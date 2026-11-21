@@ -1,0 +1,14 @@
+{
+  "name": "cri-campus-thrift-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CRI Campus Thrift Hub — student marketplace with escrow payments, VICX anti-fraud and a 3D crystal hero. Classic Resource Innovation Ltd.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED"
+}

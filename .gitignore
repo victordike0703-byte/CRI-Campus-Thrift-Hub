@@ -1,0 +1,17 @@
+# dependencies
+node_modules/
+
+# environment secrets
+.env
+
+# live data (never commit the production database)
+data/db.json
+data/backups/
+
+# user uploads (keep only the demo seed photos)
+uploads/*
+!uploads/seed
+
+# logs & OS junk
+*.log
+.DS_Store
