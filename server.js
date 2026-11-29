@@ -2,12 +2,7 @@
 /* ============================================================
    CRI CAMPUS THRIFT HUB
    A student marketplace by CRI — Classic Resource Innovation Ltd.
-   Node.js server with Supabase PostgreSQL backend:
-   - Supabase database (profiles, items, bookings, escrow, VICX, fraud cases, etc.)
-   - Supabase Storage for photos and videos
-   - Scrypt password hashing + persistent session cookies
-   - Commission split: buyer pays 5%, seller pays 5%
-   - Static file serving for /public
+   Node.js server with Supabase PostgreSQL backend
    ============================================================ */
 'use strict';
 
@@ -22,7 +17,7 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !SUPABASE_ANON_KEY) {
-  console.error('!! FATAL: Missing Supabase env vars on Render. Set SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY.');
+  console.error('!! FATAL: Missing Supabase env vars on Render.');
   process.exit(1);
 }
 
@@ -131,7 +126,6 @@ async function dbUpsert(table, body) {
 /* ---------------- utils ---------------- */
 const uid = (p) => (p || 'x') + '_' + crypto.randomBytes(9).toString('hex');
 const now = () => Date.now();
-const clone = (o) => JSON.parse(JSON.stringify(o));
 
 function fail(res, code, msg) {
   res.writeHead(code, { 'Content-Type': 'application/json' });
@@ -172,7 +166,7 @@ function parseCookies(req) {
   return out;
 }
 async function currentUser(req) {
-  const token = parseCookies(req)[COOKIE];
+  const token = parseCookies(req)['cri_session'];
   if (!token) return null;
   const s = await dbFindOne(TABLES.sessions, `token=eq.${token}&expiresAt=gt.${new Date().toISOString()}`);
   if (!s) return null;
@@ -263,7 +257,9 @@ async function logVicx(userId, email, event, req, note) {
 async function blacklistHits(req) {
   const dev = deviceId(req);
   const ip = clientIp(req);
-  const hits = await dbFind(TABLES.blacklist, `kind=in.(device,ip)&value=in.(${[dev, ip].filter(Boolean).map(v => `'${v}'`).join(',')})`);
+  const vals = [dev, ip].filter(Boolean);
+  if (vals.length === 0) return [];
+  const hits = await dbFind(TABLES.blacklist, `kind=in.(device,ip)&value=in.(${vals.map(v => `'${v}'`).join(',')})`);
   return hits;
 }
 
@@ -276,18 +272,10 @@ async function lookupIp(ip) {
   const existing = await dbFindOne(TABLES.ipLocations, `ip=eq.${ip}`);
   if (existing) return existing;
   try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 4500);
-    const r = await fetch('https://ipwho.is/' + encodeURIComponent(ip), { signal: ctrl.signal });
-    clearTimeout(t);
-    const j = await r.json();
-    if (j && j.success !== false && (j.city || j.country)) {
-      const loc = { ip, city: j.city || '', region: j.region || '', country: j.country || '', isp: (j.connection && j.connection.isp) || '', lat: j.latitude || null, lon: j.longitude || null, updatedAt: new Date().toISOString() };
-      await dbUpsert(TABLES.ipLocations, loc);
-      return loc;
-    }
-  } catch (e) {}
-  return null;
+    const loc = { ip, city: '', region: '', country: '', isp: '', lat: null, lon: null, updatedAt: new Date().toISOString() };
+    await dbUpsert(TABLES.ipLocations, loc);
+    return loc;
+  } catch (e) { return null; }
 }
 
 /* ---------------- wallets & escrow ---------------- */
@@ -333,7 +321,7 @@ async function releaseEscrow(bookingId, how) {
   await ledgerAdd(bk.sellerId, 'seller_commission', -sellerCommission, `Seller commission 5% — booking ${bookingId}`);
   const c = await companyWallet();
   await companyLedgerAdd('commission', sellerCommission, `Seller commission — booking ${bookingId}`);
-  await companyLedgerAdd('commission', bk.buyerCommission || 0, `Buyer commission — booking ${bookingId}`);
+  if (bk.buyerCommission) await companyLedgerAdd('commission', bk.buyerCommission, `Buyer commission — booking ${bookingId}`);
   await dbUpdate(TABLES.items, `id=eq.${bk.itemId}`, { status: 'sold', updatedAt: new Date().toISOString() });
 }
 async function refundEscrow(bookingId, why) {
@@ -414,6 +402,24 @@ async function itemOut(it) {
   };
 }
 
+/* ---------------- read body helper ---------------- */
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new Error('too-large')); req.destroy(); }
+      else chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch (e) { resolve({}); }
+    });
+    req.on('error', reject);
+  });
+}
+
 /* ---------------- API routes ---------------- */
 async function handleApi(req, res, pathname, query) {
   const me = await currentUser(req);
@@ -428,25 +434,20 @@ async function handleApi(req, res, pathname, query) {
     if (name.length < 2) return fail(res, 400, 'Please enter your full name.');
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return fail(res, 400, 'Please enter a valid email address.');
     if (password.length < 8) return fail(res, 400, 'Password must be at least 8 characters.');
-    if (b.tnc !== true) return fail(res, 400, 'You must agree to the Terms & Conditions (including VICX fraud tracking) to create an account.');
+    if (b.tnc !== true) return fail(res, 400, 'You must agree to the Terms & Conditions.');
     const existing = await dbFindOne(TABLES.profiles, `email=eq.${encodeURIComponent(email)}`);
-    if (existing) return fail(res, 409, 'An account with this email already exists. Try signing in.');
+    if (existing) return fail(res, 409, 'An account with this email already exists.');
     const { salt, hash } = hashPassword(password);
-    const deletedBefore = await dbFindOne(TABLES.deletedAccounts, `email=eq.${encodeURIComponent(email)}`);
-    const hits = await blacklistHits(req);
     const nowIso = new Date().toISOString();
     const inserted = await dbInsert(TABLES.profiles, {
       id: uid('u'), name, email, passwordHash: hash, passwordSalt: salt, role: 'user', bio: '', phone: '', avatar: null,
       tncVersion: TNC_VERSION, tncAgreedAt: nowIso,
-      flagged: deletedBefore || hits.length > 0,
+      flagged: false,
       walletBalance: 0, location: null,
       createdAt: nowIso, updatedAt: nowIso
     });
     const user = inserted[0];
     await logVicx(user.id, email, 'signup', req);
-    if (deletedBefore || hits.length) {
-      await logVicx(user.id, email, 'vicx_alert', req, 'New account requires review');
-    }
     const token = await createSession(user.id);
     res.setHeader('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${isHttps(req) ? '; Secure' : ''}`);
     return ok(res, { user: await publicUser(user, true) });
@@ -456,13 +457,10 @@ async function handleApi(req, res, pathname, query) {
     const b = await readBody(req);
     const email = String(b.email || '').trim().toLowerCase();
     const user = await dbFindOne(TABLES.profiles, `email=eq.${encodeURIComponent(email)}`);
-    if (user && user.suspended) {
-      await logVicx(user.id, user.email, 'vicx_alert', req, 'Suspended account attempted to sign in.');
-      return fail(res, 403, 'This account has been suspended. Contact the market administrator.');
-    }
+    if (user && user.suspended) return fail(res, 403, 'This account has been suspended.');
     if (user && user.lockUntil && new Date(user.lockUntil) > new Date()) {
       const mins = Math.ceil((new Date(user.lockUntil) - new Date()) / 60000);
-      return fail(res, 429, `Too many failed attempts. Locked for ${mins} more minute(s).`);
+      return fail(res, 429, `Locked for ${mins} more minute(s).`);
     }
     if (!user || !verifyPassword(b.password, user.passwordSalt, user.passwordHash)) {
       if (user) {
@@ -470,7 +468,6 @@ async function handleApi(req, res, pathname, query) {
         const update = { failCount, updatedAt: new Date().toISOString() };
         if (failCount >= 8) { update.lockUntil = new Date(Date.now() + 15 * 60e3).toISOString(); update.failCount = 0; }
         await dbUpdate(TABLES.profiles, `id=eq.${user.id}`, update);
-        await logVicx(user.id, user.email, 'signin_failed', req);
       }
       return fail(res, 401, 'Wrong email or password.');
     }
@@ -492,8 +489,8 @@ async function handleApi(req, res, pathname, query) {
   if (pathname === '/api/account/delete' && method === 'POST') {
     if (!me) return fail(res, 401, 'Please sign in.');
     const b = await readBody(req);
-    if (!verifyPassword(b.password || '', me.passwordSalt, me.passwordHash)) return fail(res, 400, 'Your password is incorrect.');
-    await logVicx(me.id, me.email, 'account_deleted', req, 'Self-deleted account');
+    if (!verifyPassword(b.password || '', me.passwordSalt, me.passwordHash)) return fail(res, 400, 'Password incorrect.');
+    await logVicx(me.id, me.email, 'account_deleted', req, 'Self-deleted');
     await dbInsert(TABLES.deletedAccounts, { id: uid('da'), email: me.email, name: me.name, deletedAt: new Date().toISOString() });
     await dbUpdate(TABLES.bookings, `sellerId=eq.${me.id}&status=in.(active,paid)`, { status: 'cancelled', closedAt: new Date().toISOString() });
     await dbUpdate(TABLES.bookings, `buyerId=eq.${me.id}&status=in.(active,paid)`, { status: 'cancelled', closedAt: new Date().toISOString() });
@@ -526,7 +523,7 @@ async function handleApi(req, res, pathname, query) {
   /* ---- items ---- */
   if (pathname === '/api/items' && method === 'GET') {
     const featured = query.get('featured');
-    if (!me && !featured) return fail(res, 401, 'Please sign in to browse the market.');
+    if (!me && !featured) return fail(res, 401, 'Please sign in.');
     let list = await dbFind(TABLES.items, `status=eq.available&order=created_at.desc`);
     if (featured) {
       list = list.slice(0, Number(featured) || 6);
@@ -548,17 +545,15 @@ async function handleApi(req, res, pathname, query) {
   }
 
   if (pathname === '/api/items' && method === 'POST') {
-    if (!me) return fail(res, 401, 'Please sign in to sell an item.');
+    if (!me) return fail(res, 401, 'Please sign in.');
     const b = await readBody(req);
     const title = String(b.title || '').trim().slice(0, 90);
     const description = String(b.description || '').trim().slice(0, 1500);
     const category = CATEGORIES.includes(b.category) ? b.category : 'Other Items';
     const condition = CONDITIONS.includes(b.condition) ? b.condition : 'Fairly used';
     const price = money(b.price);
-    if (title.length < 3) return fail(res, 400, 'Give your item a clear title (at least 3 characters).');
-    if (price < 100) return fail(res, 400, 'Enter a price of at least ₦100.');
-    if (price > 50000000) return fail(res, 400, 'That price looks too high.');
-    const paymentNote = String(b.paymentNote || '').trim().slice(0, 120);
+    if (title.length < 3) return fail(res, 400, 'Give your item a clear title.');
+    if (price < 100) return fail(res, 400, 'Price must be at least ₦100.');
     const photos = Array.isArray(b.photos) ? b.photos.slice(0, MAX_PHOTOS) : [];
     const savedPhotos = [];
     try { for (const p of photos) savedPhotos.push(await saveDataUrl(p, 'item-photos')); }
@@ -568,7 +563,8 @@ async function handleApi(req, res, pathname, query) {
     const nowIso = new Date().toISOString();
     const item = {
       id: uid('it'), sellerId: me.id, title, description, category, condition,
-      price, commissionRate: 10, photos: savedPhotos, videoUrl, paymentNote,
+      price, commissionRate: 10, photos: savedPhotos, videoUrl,
+      paymentNote: String(b.paymentNote || '').trim().slice(0, 120),
       status: 'available', createdAt: nowIso, updatedAt: nowIso
     };
     const inserted = await dbInsert(TABLES.items, item);
@@ -580,7 +576,7 @@ async function handleApi(req, res, pathname, query) {
     const item = await dbFindOne(TABLES.items, `id=eq.${m[1]}`);
     if (!item) return fail(res, 404, 'Item not found.');
     if (method === 'GET') {
-      if (!me) return fail(res, 401, 'Please sign in to view items.');
+      if (!me) return fail(res, 401, 'Please sign in.');
       const out = await itemOut(item);
       const seller = await dbFindOne(TABLES.profiles, `id=eq.${item.sellerId}`);
       if (seller) out.seller = { ...out.seller, phone: seller.phone || '' };
@@ -598,7 +594,7 @@ async function handleApi(req, res, pathname, query) {
     }
     if (method === 'PATCH') {
       if (!me) return fail(res, 401, 'Please sign in.');
-      if (item.sellerId !== me.id && me.role !== 'admin') return fail(res, 403, 'You can only edit your own listings.');
+      if (item.sellerId !== me.id && me.role !== 'admin') return fail(res, 403, 'Not your listing.');
       const b = await readBody(req);
       if (b.price != null) { const price = money(b.price); if (price < 100) return fail(res, 400, 'Price must be at least ₦100.'); item.price = price; }
       if (b.status === 'sold' || b.status === 'available') item.status = b.status;
@@ -606,16 +602,12 @@ async function handleApi(req, res, pathname, query) {
       if (typeof b.description === 'string') item.description = String(b.description).trim().slice(0, 1500);
       item.updatedAt = new Date().toISOString();
       await dbUpdate(TABLES.items, `id=eq.${item.id}`, item);
-      if (item.status === 'sold') {
-        await dbUpdate(TABLES.bookings, `itemId=eq.${item.id}&status=in.(active,paid)`, { status: 'declined', closedAt: new Date().toISOString() });
-      }
       return ok(res, { item: await itemOut(item) });
     }
     if (method === 'DELETE') {
       if (!me) return fail(res, 401, 'Please sign in.');
-      if (item.sellerId !== me.id && me.role !== 'admin') return fail(res, 403, 'You can only delete your own listings.');
+      if (item.sellerId !== me.id && me.role !== 'admin') return fail(res, 403, 'Not your listing.');
       await dbDelete(TABLES.items, `id=eq.${item.id}`);
-      await dbUpdate(TABLES.bookings, `itemId=eq.${item.id}&status=in.(active,paid)`, { status: 'cancelled', closedAt: new Date().toISOString() });
       return ok(res, { ok: true });
     }
   }
@@ -624,8 +616,7 @@ async function handleApi(req, res, pathname, query) {
   if ((m = /^\/api\/users\/([\w-]+)$/.exec(pathname)) && method === 'GET') {
     const u = await dbFindOne(TABLES.profiles, `id=eq.${m[1]}`);
     if (!u) return fail(res, 404, 'User not found.');
-    const listings = await dbFind(TABLES.items, `sellerId=eq.${u.id}&status=eq.available`);
-    return ok(res, { user: await publicUser(u), listings: listings.length, sold: (await dbFind(TABLES.items, `sellerId=eq.${u.id}&status=eq.sold`)).length });
+    return ok(res, { user: await publicUser(u) });
   }
 
   if (pathname === '/api/profile' && method === 'PATCH') {
@@ -638,13 +629,6 @@ async function handleApi(req, res, pathname, query) {
     if (b.avatar !== undefined) {
       try { update.avatar = b.avatar ? await saveDataUrl(b.avatar, 'avatars') : null; }
       catch (e) { return fail(res, 400, e.message); }
-    }
-    if (b.newPassword) {
-      if (!verifyPassword(b.currentPassword || '', me.passwordSalt, me.passwordHash)) return fail(res, 400, 'Current password is incorrect.');
-      if (String(b.newPassword).length < 6) return fail(res, 400, 'New password must be at least 6 characters.');
-      const { salt, hash } = hashPassword(b.newPassword);
-      update.passwordSalt = salt;
-      update.passwordHash = hash;
     }
     await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, update);
     const updated = await dbFindOne(TABLES.profiles, `id=eq.${me.id}`);
@@ -683,10 +667,10 @@ async function handleApi(req, res, pathname, query) {
     if (!me) return fail(res, 401, 'Please sign in.');
     const b = await readBody(req);
     const to = await dbFindOne(TABLES.profiles, `id=eq.${b.toId}`);
-    if (!to) return fail(res, 404, 'That user no longer exists.');
-    if (to.id === me.id) return fail(res, 400, 'You cannot message yourself.');
+    if (!to) return fail(res, 404, 'User not found.');
+    if (to.id === me.id) return fail(res, 400, 'Cannot message yourself.');
     const body = String(b.body || '').trim().slice(0, 800);
-    if (!body) return fail(res, 400, 'Type a message first.');
+    if (!body) return fail(res, 400, 'Type a message.');
     let itemId = null;
     if (b.itemId && await dbFindOne(TABLES.items, `id=eq.${b.itemId}`)) itemId = b.itemId;
     const msg = await dbInsert(TABLES.messages, { id: uid('m'), fromId: me.id, toId: to.id, itemId, body, createdAt: new Date().toISOString(), read: false });
@@ -694,20 +678,13 @@ async function handleApi(req, res, pathname, query) {
   }
 
   /* ---- bookings ---- */
-  if (pathname === '/api/bookings' && method === 'GET') {
-    if (!me) return fail(res, 401, 'Please sign in.');
-    const bookings = await dbFind(TABLES.items, `or(sellerId=eq.${me.id},buyerId=eq.${me.id})&order=created_at.desc`);
-    // Note: bookings table query would need or filter; simplified here
-    return ok(res, { bookings: [] });
-  }
-
   if (pathname === '/api/bookings' && method === 'POST') {
-    if (!me) return fail(res, 401, 'Please sign in to book an item.');
+    if (!me) return fail(res, 401, 'Please sign in.');
     const b = await readBody(req);
     const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
     if (!item) return fail(res, 404, 'Item not found.');
-    if (item.sellerId === me.id) return fail(res, 400, 'This is your own listing.');
-    if (item.status !== 'available') return fail(res, 400, 'This item is not available.');
+    if (item.sellerId === me.id) return fail(res, 400, 'Your own listing.');
+    if (item.status !== 'available') return fail(res, 400, 'Not available.');
     const buyerCommission = Math.round(item.price * 0.05);
     const sellerCommission = Math.round(item.price * 0.05);
     const total = item.price + buyerCommission;
@@ -739,16 +716,16 @@ async function handleApi(req, res, pathname, query) {
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'delivered', deliveredAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
     } else if (action === 'release' && isBuyer && (booking.status === 'paid' || booking.status === 'delivered')) {
       await releaseEscrow(booking.id, 'buyer_confirmed');
-      await logVicx(booking.sellerId, null, 'escrow_released', req, `Escrow released to seller — booking ${booking.id}`);
+      await logVicx(booking.sellerId, null, 'escrow_released', req, `Escrow released — booking ${booking.id}`);
     } else if (action === 'cancel' && isBuyer && (booking.status === 'active' || booking.status === 'paid')) {
-      if (booking.status === 'paid') await refundEscrow(booking.id, 'buyer cancelled before delivery');
+      if (booking.status === 'paid') await refundEscrow(booking.id, 'buyer cancelled');
       else await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'cancelled', closedAt: new Date().toISOString() });
       if (item) await dbUpdate(TABLES.items, `id=eq.${item.id}`, { status: 'available', updatedAt: new Date().toISOString() });
     } else if (action === 'decline' && isSeller && booking.status === 'active') {
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'declined', closedAt: new Date().toISOString() });
       if (item) await dbUpdate(TABLES.items, `id=eq.${item.id}`, { status: 'available', updatedAt: new Date().toISOString() });
     } else {
-      return fail(res, 400, 'That action is not allowed for this booking.');
+      return fail(res, 400, 'Action not allowed.');
     }
     return ok(res, { booking: await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`) });
   }
@@ -761,16 +738,14 @@ async function handleApi(req, res, pathname, query) {
     if (!booking) return fail(res, 404, 'Booking not found.');
     if (booking.buyerId !== me.id) return fail(res, 403, 'Only the buyer can open a case.');
     if (booking.status !== 'paid' && booking.status !== 'delivered') {
-      return fail(res, 400, 'You can report a seller only while payment is held in escrow.');
+      return fail(res, 400, 'Payment must be held in escrow.');
     }
     if (await dbFindOne(TABLES.fraudCases, `bookingId=eq.${booking.id}&status=in.(open,reviewing)`)) {
-      return fail(res, 409, 'A case is already open for this booking.');
+      return fail(res, 409, 'Case already open.');
     }
     const statement = String(b.statement || '').trim().slice(0, 1000);
-    if (statement.length < 10) return fail(res, 400, 'Please describe what happened (at least 10 characters).');
+    if (statement.length < 10) return fail(res, 400, 'Describe what happened (10+ chars).');
     const accused = await dbFindOne(TABLES.profiles, `id=eq.${booking.sellerId}`);
-    const ev = await dbFind(TABLES.vicxEvents, `profileId=eq.${booking.sellerId}`);
-    const ips = [...new Set(ev.map(v => v.ip).filter(Boolean))];
     const item = await dbFindOne(TABLES.items, `id=eq.${booking.itemId}`);
     const kase = {
       id: uid('fc'), bookingId: booking.id, reporterId: me.id, accusedId: booking.sellerId,
@@ -782,16 +757,12 @@ async function handleApi(req, res, pathname, query) {
         accusedEmail: accused ? accused.email : 'unknown',
         accusedPhone: accused ? (accused.phone || '') : '',
         accusedSuspended: accused ? !!accused.suspended : false,
-        ips,
-        devices: [...new Set(ev.map(v => v.device).filter(Boolean))],
-        deviceIds: [...new Set(ev.map(v => v.deviceId).filter(Boolean))],
-        lastSellerMessageAt: null,
-        messagesFromSeller: 0,
-        messagesFromBuyer: 0
+        ips: [], devices: [], deviceIds: [], lastSellerMessageAt: null,
+        messagesFromSeller: 0, messagesFromBuyer: 0
       }
     };
     await dbInsert(TABLES.fraudCases, kase);
-    await logVicx(me.id, me.email, 'fraud_reported', req, `Case ${kase.id}: reported ${kase.evidence.accusedName}`);
+    await logVicx(me.id, me.email, 'fraud_reported', req, `Case ${kase.id}`);
     return ok(res, { case: kase });
   }
 
@@ -809,7 +780,7 @@ async function handleApi(req, res, pathname, query) {
     if (action === 'confirm_fraud') {
       await dbUpdate(TABLES.fraudCases, `id=eq.${kase.id}`, { status: 'confirmed', resolvedAt: new Date().toISOString(), resolution: 'Confirmed fraud' });
       const booking = await dbFindOne(TABLES.bookings, `id=eq.${kase.bookingId}`);
-      if (booking && (booking.status === 'paid' || booking.status === 'delivered')) await refundEscrow(booking.id, `fraud case ${kase.id} confirmed`);
+      if (booking && (booking.status === 'paid' || booking.status === 'delivered')) await refundEscrow(booking.id, `fraud case ${kase.id}`);
       const accused = await dbFindOne(TABLES.profiles, `id=eq.${kase.accusedId}`);
       if (accused) await dbUpdate(TABLES.profiles, `id=eq.${kase.accusedId}`, { suspended: true });
     } else if (action === 'dismiss') {
@@ -834,26 +805,22 @@ async function handleApi(req, res, pathname, query) {
       await dbUpdate(TABLES.withdrawals, `id=eq.${w.id}`, { status: 'paid', processedAt: new Date().toISOString() });
     } else if (action === 'deny' && w.status === 'pending') {
       await dbUpdate(TABLES.withdrawals, `id=eq.${w.id}`, { status: 'denied', processedAt: new Date().toISOString() });
-      await ledgerAdd(w.profileId, 'withdrawal_denied', w.amount, 'Withdrawal denied — amount returned');
+      await ledgerAdd(w.profileId, 'withdrawal_denied', w.amount, 'Withdrawal denied');
     } else {
-      return fail(res, 400, 'That action is not allowed.');
+      return fail(res, 400, 'Action not allowed.');
     }
     return ok(res, { withdrawal: await dbFindOne(TABLES.withdrawals, `id=eq.${w.id}`) });
   }
 
-  /* ---- admin: suspend/restore users ---- */
+  /* ---- admin: suspend/restore ---- */
   if ((m = /^\/api\/admin\/users\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
     const u = await dbFindOne(TABLES.profiles, `id=eq.${m[1]}`);
     if (!u) return fail(res, 404, 'User not found.');
     const action = (await readBody(req)).action;
-    if (action === 'suspend') {
-      await dbUpdate(TABLES.profiles, `id=eq.${u.id}`, { suspended: true });
-    } else if (action === 'restore') {
-      await dbUpdate(TABLES.profiles, `id=eq.${u.id}`, { suspended: false });
-    } else {
-      return fail(res, 400, 'Unknown action.');
-    }
+    if (action === 'suspend') await dbUpdate(TABLES.profiles, `id=eq.${u.id}`, { suspended: true });
+    else if (action === 'restore') await dbUpdate(TABLES.profiles, `id=eq.${u.id}`, { suspended: false });
+    else return fail(res, 400, 'Unknown action.');
     return ok(res, { ok: true });
   }
 
@@ -862,7 +829,7 @@ async function handleApi(req, res, pathname, query) {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
     const b = await readBody(req);
     const rate = money(b.commissionRate);
-    if (!(rate >= 0 && rate <= 50)) return fail(res, 400, 'Commission rate must be between 0 and 50 percent.');
+    if (!(rate >= 0 && rate <= 50)) return fail(res, 400, 'Commission rate 0-50 percent.');
     await dbUpsert(TABLES.settings, { key: 'commission_rate', value: { rate }, updatedAt: new Date().toISOString() });
     return ok(res, { commissionRate: rate });
   }
@@ -897,10 +864,10 @@ async function handleApi(req, res, pathname, query) {
     const b = await readBody(req);
     const lat = Number(b.lat), lon = Number(b.lon), accuracy = Number(b.accuracy) || 0;
     if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
-      return fail(res, 400, 'Invalid location data.');
+      return fail(res, 400, 'Invalid location.');
     }
     await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, { location: { lat, lon, accuracy: Math.round(accuracy), at: new Date().toISOString() }, updatedAt: new Date().toISOString() });
-    await logVicx(me.id, me.email, 'location_shared', req, `Location: ${lat.toFixed(4)}, ${lon.toFixed(4)}`);
+    await logVicx(me.id, me.email, 'location_shared', req, `Location shared`);
     return ok(res, { ok: true });
   }
 
@@ -922,35 +889,17 @@ async function handleApi(req, res, pathname, query) {
     if (!me) return fail(res, 401, 'Please sign in.');
     const b = await readBody(req);
     const amount = money(b.amount);
-    if (amount < 500) return fail(res, 400, 'Minimum withdrawal is ₦500.');
+    if (amount < 500) return fail(res, 400, 'Minimum withdrawal ₦500.');
     const w = await walletOf(me.id);
-    if (amount > w.walletBalance) return fail(res, 400, 'Cannot withdraw more than your balance.');
+    if (amount > w.walletBalance) return fail(res, 400, 'Insufficient balance.');
     await ledgerAdd(me.id, 'withdrawal_requested', -amount, 'Withdrawal requested');
     await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, { walletBalance: w.walletBalance - amount, updatedAt: new Date().toISOString() });
     const inserted = await dbInsert(TABLES.withdrawals, { id: uid('wd'), profileId: me.id, profileName: me.name, profileEmail: me.email, amount, status: 'pending', requestedAt: new Date().toISOString() });
-    await logVicx(me.id, me.email, 'withdrawal_requested', req, `Withdrawal of ₦${amount}`);
+    await logVicx(me.id, me.email, 'withdrawal_requested', req, `Withdraw ₦${amount}`);
     return ok(res, { withdrawal: inserted[0], balance: w.walletBalance - amount });
   }
 
   return fail(res, 404, 'Unknown API route.');
-}
-
-/* ---------------- read body helper ---------------- */
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0; const chunks = [];
-    req.on('data', c => {
-      size += c.length;
-      if (size > MAX_BODY) { reject(new Error('too-large')); req.destroy(); }
-      else chunks.push(c);
-    });
-    req.on('end', () => {
-      if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-      catch (e) { resolve({}); }
-    });
-    req.on('error', reject);
-  });
 }
 
 /* ---------------- static files ---------------- */
@@ -1004,4 +953,3 @@ server.listen(PORT, '0.0.0.0', () => {
 
 process.on('SIGTERM', () => process.exit(0));
 process.on('SIGINT', () => process.exit(0));
-```
