@@ -506,6 +506,7 @@ function readBody(req) {
 async function handleApi(req, res, pathname, query) {
   const me = await currentUser(req);
   const method = req.method;
+  let m; // reusable route-match variable; strict mode requires an explicit declaration
 
   /* ---- auth ---- */
   if (pathname === '/api/auth/signup' && method === 'POST') {
