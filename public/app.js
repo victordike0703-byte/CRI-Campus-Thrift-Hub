@@ -650,8 +650,9 @@ async function viewItem(r) {
         <p>You owe <b>${naira(it.total)}</b> (${naira(it.price)} price + ${naira(it.commission)} commission).${it.paymentNote ? '<br>💳 ' + esc(it.paymentNote) : ''}${it.seller && it.seller.phone ? '<br>📞 ' + esc(it.seller.phone) : ''}</p>
         <p>🔒 <b>Your payment is protected by escrow:</b> once you record it, the money is held — the seller can only receive it after you confirm you've received the item.</p>
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
-          ${settings.paystackEnabled ? '<button class="button button-primary" id="paystackPayBtn">💳 Pay securely with Paystack</button>' : ''}
-          <button class="button ${settings.paystackEnabled ? 'button-quiet' : 'button-primary'}" data-bkact="paid">✅ I have made the payment</button>
+          ${settings.paystackEnabled
+            ? '<button class="button button-primary" id="paystackPayBtn">💳 Pay securely with Paystack</button>'
+            : '<button class="button button-primary" data-bkact="paid">✅ I have made the payment</button>'}
           <button class="button button-quiet" data-bkact="cancel">Cancel booking</button>
         </div>
         ${settings.paystackEnabled ? '<small style="display:block;margin-top:8px;color:var(--muted)">Paystack verifies the exact buyer total and then places the payment into CRI escrow.</small>' : ''}
@@ -1402,7 +1403,9 @@ async function viewBookings() {
       <div class="order-side">
         <span class="status-badge status-${esc(b.status === 'confirmed' ? 'released' : b.status)}"><i></i>${labels[b.status] || esc(b.status)}</span>
         ${side === 'buyer' && b.status === 'active' ? `
-          <button class="button button-primary button-small" data-bk="paid" data-id="${esc(b.id)}">✅ I have paid</button>
+          ${settings.paystackEnabled
+            ? `<button class="button button-primary button-small" data-paystack-booking="${esc(b.id)}">💳 Pay securely</button>`
+            : `<button class="button button-primary button-small" data-bk="paid" data-id="${esc(b.id)}">✅ I have paid</button>`}
           <button class="button button-quiet button-small" data-bk="cancel" data-id="${esc(b.id)}">Cancel</button>` : ''}
         ${side === 'buyer' && b.status === 'overdue' ? `
           <button class="button button-danger button-small" data-bk="request_refund" data-id="${esc(b.id)}">↩ Request refund from admin</button>
@@ -1458,6 +1461,13 @@ async function viewBookings() {
       toast('Delivery details sent to the buyer. 📋');
       viewBookings();
     } catch (e) { toast(e.message, true); }
+  });
+  $$('[data-paystack-booking]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Opening Paystack…';
+    try {
+      const p = await api('/api/payments/initialize', { method: 'POST', body: { bookingId: b.dataset.paystackBooking } });
+      window.location.href = p.authorizationUrl;
+    } catch (e) { b.disabled = false; b.textContent = '💳 Pay securely'; toast(e.message, true); }
   });
   $$('[data-release2]').forEach(b => b.onclick = () => confirmRelease({ release: b.dataset.release2, price: b.dataset.price, fee: b.dataset.fee, seller: b.dataset.seller, sellerFee: b.dataset.sellerFee, total: b.dataset.total }, b.dataset.title));
   $$('[data-report]').forEach(b => b.onclick = () => confirmReport(b.dataset.report, b.dataset.itemtitle));

@@ -866,6 +866,7 @@ async function handleApi(req, res, pathname, query) {
     const action = body.action;
     const item = await dbFindOne(TABLES.items, `id=eq.${booking.itemId}`);
     if (action === 'paid' && isBuyer && booking.status === 'active') {
+      if (PAYSTACK_SECRET_KEY) return fail(res, 400, 'Please complete this payment through Paystack.');
       const paidAt = new Date();
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, {
         status: 'paid', paidAt: paidAt.toISOString(),
