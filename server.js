@@ -611,17 +611,22 @@ async function handleApi(req, res, pathname, query) {
   if (pathname === '/api/items' && method === 'GET') {
     const featured = query.get('featured');
     if (!me && !featured) return fail(res, 401, 'Please sign in.');
-    let list = await dbFind(TABLES.items, `status=eq.available&order=created_at.desc`);
-    if (featured) {
-      list = list.slice(0, Number(featured) || 6);
-      return ok(res, { items: await Promise.all(list.map(itemOut)) });
-    }
     const search = (query.get('search') || '').toLowerCase().trim();
     const category = query.get('category') || '';
     const condition = query.get('condition') || '';
     const mine = query.get('mine') === '1';
+    const includeSold = query.get('includeSold') === '1';
     const sort = query.get('sort') || 'newest';
-    if (mine && me) list = list.filter(i => i.sellerId === me.id);
+    // Sellers must still see their own booked and sold items in My listings.
+    // The public market only receives available items.
+    let list = mine && me
+      ? await dbFind(TABLES.items, `sellerId=eq.${me.id}&order=created_at.desc`)
+      : await dbFind(TABLES.items, `status=eq.available&order=created_at.desc`);
+    if (featured) {
+      list = list.slice(0, Number(featured) || 6);
+      return ok(res, { items: await Promise.all(list.map(itemOut)) });
+    }
+    if (mine && me && !includeSold) list = list.filter(i => i.status !== 'sold');
     if (!mine) list = list.filter(i => i.status === 'available');
     if (search) list = list.filter(i => (i.title + ' ' + i.description + ' ' + i.category).toLowerCase().includes(search));
     if (category && category !== 'All') list = list.filter(i => i.category === category);
