@@ -776,7 +776,8 @@ async function viewItem(r) {
   const cds = $$('[data-countdown]');
   if (cds.length && bk) {
     const tick = () => {
-      const rem = Math.max(0, bk.expiresAt - Date.now());
+      const expiryMs = typeof bk.expiresAt === 'number' ? bk.expiresAt : new Date(bk.expiresAt).getTime();
+      const rem = Math.max(0, expiryMs - Date.now());
       cds.forEach(el => el.textContent = fmtRemaining(rem));
       if (rem <= 0) { clearInterval(itemTimer); route(); }
     };
