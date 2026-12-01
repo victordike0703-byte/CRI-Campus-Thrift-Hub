@@ -92,7 +92,7 @@ function toast(msg, isError) {
 /* ---------------- state ---------------- */
 let me = null;
 let isAdmin = false;
-let settings = { commissionRate: 10, categories: [], conditions: [] };
+let settings = { commissionRate: 5, categories: [], conditions: [], paystackEnabled: false };
 let marketFilters = { search: '', category: 'All', condition: 'All', sort: 'newest' };
 let chatPoll = null;
 let itemTimer = null;
@@ -354,18 +354,22 @@ function openAuth(mode) {
         </div>
         <div class="form-field">
           <label for="aPass">Password</label>
-          <input id="aPass" name="password" type="password" placeholder="${isSignup ? 'At least 6 characters' : 'Your password'}" autocomplete="${isSignup ? 'new-password' : 'current-password'}" required>
+          <div class="password-wrapper">
+            <input id="aPass" name="password" type="password" placeholder="${isSignup ? 'At least 8 characters' : 'Your password'}" autocomplete="${isSignup ? 'new-password' : 'current-password'}" required>
+            <button type="button" class="password-toggle" id="aPassToggle" aria-label="Show password">👁️</button>
+          </div>
         </div>
         ${isSignup ? `
         <div class="terms-box" tabindex="0" aria-label="Terms and conditions summary">
-          <h4>Terms &amp; Conditions — CRI Campus Thrift Hub (v1.2)</h4>
+          <h4>Terms &amp; Conditions — CRI Campus Thrift Hub (v1.3)</h4>
           <b>1. Accounts.</b> One account per person, with your real name and details you may prove are yours.<br>
           <b>2. Trading.</b> Only legal, fairly-used items you own, described honestly. No fakes, no scams.<br>
-          <b>3. Escrow payments.</b> Buyer payments are <b>held in escrow</b> — the seller can see the payment but <b>cannot withdraw it</b> until the buyer confirms receiving the item. On confirmation the seller receives the price and CRI receives the commission. Bookings hold items for 24 hours pending payment.<br>
-          <b>4. VICX anti-fraud tracking.</b> The <b>VICX</b> system records your <b>phone number, IP address, devices (including a device fingerprint), sign-in and sign-out history (including failed attempts)</b>, key activity, and — if you choose to share it — your <b>GPS location</b>. Used <b>only</b> to investigate fraud or misconduct, visible only to administrators, and shared with <b>law enforcement</b> to recover funds where required.<br>
-          <b>5. Non-delivery fraud.</b> Taking payment without delivering is fraud. Confirmed fraudsters are suspended, the buyer's escrow is refunded, and their <b>devices and IPs are blacklisted</b> — VICX alerts administrators if they ever return.<br>
-          <b>6. Deleting your account does not erase VICX records.</b><br>
-          <b>7. Safety.</b> Meet in public campus places and inspect items before confirming receipt.<br>
+          <b>3. Commission fees.</b> A <b>5% commission</b> is charged to <b>both buyer and seller</b> on every transaction. The buyer pays 5% on top of the item price, and the seller pays 5% deducted from their payout. Example: Item priced ₦10,000 → Buyer pays ₦10,500 (₦10,000 + ₦500 commission) → Seller receives ₦9,500 (₦10,000 − ₦500 commission). CRI receives ₦1,000 total commission.<br>
+          <b>4. Escrow payments.</b> Buyer payments are <b>held in escrow</b> — the seller can see the payment but <b>cannot withdraw it</b> until the buyer confirms receiving the item. On confirmation the seller receives the price minus 5% commission, and CRI receives the commission. Bookings hold items for 24 hours pending payment.<br>
+          <b>5. VICX anti-fraud tracking.</b> The <b>VICX</b> system records your <b>phone number, IP address, devices (including a device fingerprint), sign-in and sign-out history (including failed attempts)</b>, key activity, and — if you choose to share it — your <b>GPS location</b>. Used <b>only</b> to investigate fraud or misconduct, visible only to administrators, and shared with <b>law enforcement</b> to recover funds where required.<br>
+          <b>6. Non-delivery fraud.</b> Taking payment without delivering is fraud. Confirmed fraudsters are suspended, the buyer's escrow is refunded, and their <b>devices and IPs are blacklisted</b> — VICX alerts administrators if they ever return.<br>
+          <b>7. Deleting your account does not erase VICX records.</b><br>
+          <b>8. Safety.</b> Meet in public campus places and inspect items before confirming receipt.<br>
           <em>Full terms are available under “Terms” in the footer of every page.</em>
         </div>
         <div class="tnc-check">
@@ -383,6 +387,20 @@ function openAuth(mode) {
   $('#authClose').onclick = close;
   $('#authBackdrop').onclick = e => { if (e.target.id === 'authBackdrop') close(); };
   $('#authSwitch').onclick = () => openAuth(isSignup ? 'signin' : 'signup');
+  // Password show/hide toggle
+  $('#aPassToggle').onclick = () => {
+    const input = $('#aPass');
+    const btn = $('#aPassToggle');
+    if (input.type === 'password') {
+      input.type = 'text';
+      btn.textContent = '🙈';
+      btn.setAttribute('aria-label', 'Hide password');
+    } else {
+      input.type = 'password';
+      btn.textContent = '👁️';
+      btn.setAttribute('aria-label', 'Show password');
+    }
+  };
   $('#authForm').onsubmit = async e => {
     e.preventDefault();
     const btn = $('#authSubmit');
@@ -632,8 +650,20 @@ async function viewItem(r) {
         <p>You owe <b>${naira(it.total)}</b> (${naira(it.price)} price + ${naira(it.commission)} commission).${it.paymentNote ? '<br>💳 ' + esc(it.paymentNote) : ''}${it.seller && it.seller.phone ? '<br>📞 ' + esc(it.seller.phone) : ''}</p>
         <p>🔒 <b>Your payment is protected by escrow:</b> once you record it, the money is held — the seller can only receive it after you confirm you've received the item.</p>
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
-          <button class="button button-primary" data-bkact="paid">✅ I have made the payment</button>
+          ${settings.paystackEnabled ? '<button class="button button-primary" id="paystackPayBtn">💳 Pay securely with Paystack</button>' : ''}
+          <button class="button ${settings.paystackEnabled ? 'button-quiet' : 'button-primary'}" data-bkact="paid">✅ I have made the payment</button>
           <button class="button button-quiet" data-bkact="cancel">Cancel booking</button>
+        </div>
+        ${settings.paystackEnabled ? '<small style="display:block;margin-top:8px;color:var(--muted)">Paystack verifies the exact buyer total and then places the payment into CRI escrow.</small>' : ''}
+      </div>`;
+  } else if (booked && bk && bk.isMine && (bkSt === 'overdue' || bkSt === 'refund_requested')) {
+    statusBlock = `
+      <div class="booked-panel">
+        <h4>⚠ Delivery deadline passed</h4>
+        <p>The seller has not marked this item delivered within 24 hours of your payment. You may request an administrator-authorized refund.</p>
+        <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
+          ${bkSt === 'overdue' ? `<button class="button button-danger" data-bkact="request_refund">↩ Request refund from admin</button>` : '<span class="status-badge status-active"><i></i>Refund under admin review</span>'}
+          <button class="button button-quiet" data-report="${esc(bk.id)}" data-itemtitle="${esc(it.title)}">⚠ Report a problem</button>
         </div>
       </div>`;
   } else if (booked && bk && bk.isMine && inEscrow) {
@@ -643,7 +673,7 @@ async function viewItem(r) {
         <p>You paid <b>${naira(it.total)}</b> on <b>${new Date(bk.paidAt || Date.now()).toLocaleString('en-GB', { date: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</b>. The seller can see the payment but <b>cannot withdraw it</b> — the money is only released when you confirm you have received the item.</p>
         ${bkSt === 'delivered' ? '<p>📦 The seller marked this item as delivered. Check it carefully, then confirm to release the payment.</p>' : '<p>Waiting for the seller to deliver the item.</p>'}
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
-          <button class="button button-primary" data-release="${esc(bk.id)}" data-price="${it.price}" data-fee="${it.commission}" data-total="${it.total}">✅ Confirm item received</button>
+          <button class="button button-primary" data-release="${esc(bk.id)}" data-price="${it.price}" data-fee="${it.commission}" data-seller="${it.sellerReceives}" data-seller-fee="${it.sellerCommission}" data-total="${it.total}">✅ Confirm item received</button>
           <button class="button button-danger" data-report="${esc(bk.id)}" data-itemtitle="${esc(it.title)}">⚠ Report a problem</button>
         </div>
         <p style="margin-top:9px;font-size:10.5px">Seller gone silent or item never arrived? Open a case — your money stays frozen in escrow while it is investigated.</p>
@@ -690,6 +720,7 @@ async function viewItem(r) {
       <div>
         <div class="gallery-main">${photoHtml}${sold ? sealHtml() : ''}</div>
         ${main.length > 1 ? `<div class="gallery-thumbs">${main.map((p, i) => `<button data-photo="${esc(p)}" class="${i === 0 ? 'active' : ''}" aria-label="Photo ${i + 1}"><img src="${esc(p)}" alt=""></button>`).join('')}</div>` : ''}
+        ${it.videoUrl ? `<div class="detail-card item-video-card" style="margin-top:17px"><span class="eyebrow"><i></i>Item video</span><video class="item-video" src="${esc(it.videoUrl)}" controls preload="metadata" playsinline></video></div>` : ''}
         <div class="detail-card" style="margin-top:17px">
           <span class="eyebrow"><i></i>Description</span>
           <p class="description-block" style="margin:10px 0 0">${esc(it.description) || 'The seller did not add a description. Use messages to ask questions.'}</p>
@@ -712,8 +743,10 @@ async function viewItem(r) {
             <h4>💰 Price breakdown</h4>
             <dl>
               <dt>Price tag</dt><dd>${naira(it.price)}</dd>
-              <dt>Commission (${it.commissionRate}%)</dt><dd>${naira(it.commission)}</dd>
-              <div class="grand"><dt>Buyer pays</dt><dd>${naira(it.total)}</dd></div>
+              <dt>Buyer commission (5%)</dt><dd>${naira(it.buyerCommission || it.commission)}</dd>
+              <div class="grand"><dt>Buyer pays</dt><dd>${naira(it.totalBuyerPays || it.total)}</dd></div>
+              <dt>Seller commission (5%)</dt><dd>−${naira(it.sellerCommission)}</dd>
+              <div class="grand"><dt>Seller receives after confirmation</dt><dd>${naira(it.sellerReceives)}</dd></div>
             </dl>
           </div>
           ${statusBlock}
@@ -757,6 +790,14 @@ async function viewItem(r) {
   });
   const book = $('#bookBtn');
   if (book) book.onclick = () => confirmBook(it);
+  const paystackPay = $('#paystackPayBtn');
+  if (paystackPay) paystackPay.onclick = async () => {
+    paystackPay.disabled = true; paystackPay.textContent = 'Opening Paystack…';
+    try {
+      const p = await api('/api/payments/initialize', { method: 'POST', body: { bookingId: bk.id } });
+      window.location.href = p.authorizationUrl;
+    } catch (e) { paystackPay.disabled = false; paystackPay.textContent = '💳 Pay securely with Paystack'; toast(e.message, true); }
+  };
   const msg = $('#msgSellerBtn');
   if (msg) msg.onclick = () => nav('messages', it.sellerId, 'item=' + it.id);
   const rep = $('[data-report]');
@@ -808,9 +849,10 @@ function confirmRelease(d, itemTitle) {
       <div class="commission-preview">
         <h4>🔒 Escrow will be released</h4>
         <dl>
-          <dt>To the seller</dt><dd>${naira(d.price)}</dd>
-          <dt>Commission to CRI</dt><dd>${naira(d.fee)}</dd>
-          <div class="grand"><dt>Total (already paid)</dt><dd>${naira(d.total)}</dd></div>
+          <dt>Seller payout after 5% fee</dt><dd>${naira(d.seller || (Number(d.price) - Number(d.fee)))}</dd>
+          <dt>Buyer commission (5%)</dt><dd>${naira(d.fee)}</dd>
+          <dt>Seller commission (5%)</dt><dd>${naira(d.sellerFee || Number(d.price) * 0.05)}</dd>
+          <div class="grand"><dt>Total buyer payment</dt><dd>${naira(d.total)}</dd></div>
         </dl>
       </div>
       <button class="button button-primary button-wide" id="rlConfirm">✅ Yes — release the payment</button>
@@ -943,6 +985,7 @@ function editPrice(it) {
 /* ---------------- view: sell ---------------- */
 async function viewSell() {
   const photos = []; // data URLs
+  let video = null; // video data URL
   const catOpts = settings.categories.map(c => `<option>${esc(c)}</option>`).join('');
   const condOpts = settings.conditions.map(c => `<option>${esc(c)}</option>`).join('');
   $('#screen').innerHTML = `
@@ -957,6 +1000,42 @@ async function viewSell() {
         <label>Photos (up to 4 — the first one is the cover)</label>
         <div class="photo-picker" id="photoPicker"></div>
         <small>JPG, PNG or WEBP · photos are resized automatically</small>
+        <div class="enhance-controls" id="enhanceControls" style="display:none">
+          <div class="enhance-control">
+            <label>Brightness</label>
+            <input type="range" id="enhanceBrightness" min="50" max="150" value="100">
+            <span id="enhanceBrightnessVal">100%</span>
+          </div>
+          <div class="enhance-control">
+            <label>Contrast</label>
+            <input type="range" id="enhanceContrast" min="50" max="150" value="100">
+            <span id="enhanceContrastVal">100%</span>
+          </div>
+          <div class="enhance-control">
+            <label>Saturation</label>
+            <input type="range" id="enhanceSaturation" min="0" max="200" value="100">
+            <span id="enhanceSaturationVal">100%</span>
+          </div>
+        </div>
+        <div class="enhance-actions" id="enhanceActions" style="display:none">
+          <button type="button" class="enhance-btn" id="enhanceReset">Reset</button>
+          <button type="button" class="enhance-btn" id="enhanceAuto">Auto-enhance</button>
+        </div>
+      </div>
+      <div class="form-field">
+        <label>Video (optional — 30 seconds max)</label>
+        <div class="video-picker" id="videoPicker">
+          <div id="videoPlaceholder">
+            <div style="font-size:32px;margin-bottom:8px">🎥</div>
+            <button type="button" class="button button-quiet" id="videoAddBtn">Add video</button>
+            <div class="video-info">MP4, WebM · Max 50MB · 30 seconds</div>
+          </div>
+          <div id="videoPreview" style="display:none">
+            <video class="video-preview" controls></video>
+            <div class="video-info" id="videoInfo"></div>
+            <button type="button" class="video-remove" id="videoRemoveBtn">Remove video</button>
+          </div>
+        </div>
       </div>
       <div class="form-grid">
         <div class="form-field full-field">
@@ -1026,19 +1105,110 @@ async function viewSell() {
   }
   renderPicker();
 
+  // Video upload
+  const videoPicker = $('#videoPicker');
+  const videoPlaceholder = $('#videoPlaceholder');
+  const videoPreview = $('#videoPreview');
+  const videoEl = videoPreview.querySelector('video');
+  const videoInfo = $('#videoInfo');
+  $('#videoAddBtn').onclick = () => {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = 'video/mp4,video/webm,video/quicktime';
+    inp.onchange = async () => {
+      const f = inp.files[0];
+      if (!f) return;
+      if (f.size > 50 * 1024 * 1024) return toast('Video too large (max 50MB).', true);
+      try {
+        video = await compressVideo(f);
+        videoEl.src = video;
+        videoInfo.textContent = `${f.name} · ${(f.size / 1024 / 1024).toFixed(1)}MB`;
+        videoPlaceholder.style.display = 'none';
+        videoPreview.style.display = 'block';
+        videoPicker.classList.add('has-video');
+      } catch (e) { toast(e.message, true); }
+    };
+    inp.click();
+  };
+  $('#videoRemoveBtn').onclick = () => {
+    video = null;
+    videoEl.src = '';
+    videoPlaceholder.style.display = 'block';
+    videoPreview.style.display = 'none';
+    videoPicker.classList.remove('has-video');
+  };
+
+  // Image enhancement
+  const enhanceControls = $('#enhanceControls');
+  const enhanceActions = $('#enhanceActions');
+  const brightnessSlider = $('#enhanceBrightness');
+  const contrastSlider = $('#enhanceContrast');
+  const saturationSlider = $('#enhanceSaturation');
+  
+  function updateEnhancePreview() {
+    const b = brightnessSlider.value;
+    const c = contrastSlider.value;
+    const s = saturationSlider.value;
+    $('#enhanceBrightnessVal').textContent = b + '%';
+    $('#enhanceContrastVal').textContent = c + '%';
+    $('#enhanceSaturationVal').textContent = s + '%';
+    // Apply to first photo preview
+    const firstPhoto = picker.querySelector('.photo-slot.filled img');
+    if (firstPhoto) {
+      firstPhoto.style.filter = `brightness(${b}%) contrast(${c}%) saturate(${s}%)`;
+    }
+  }
+  
+  [brightnessSlider, contrastSlider, saturationSlider].forEach(slider => {
+    slider.oninput = updateEnhancePreview;
+  });
+  
+  $('#enhanceReset').onclick = () => {
+    brightnessSlider.value = 100;
+    contrastSlider.value = 100;
+    saturationSlider.value = 100;
+    updateEnhancePreview();
+  };
+  
+  $('#enhanceAuto').onclick = () => {
+    // Auto-enhance: boost brightness and contrast slightly
+    brightnessSlider.value = 110;
+    contrastSlider.value = 115;
+    saturationSlider.value = 120;
+    updateEnhancePreview();
+    toast('Auto-enhance applied!');
+  };
+  
+  // Show enhancement controls when photos exist
+  const originalRenderPicker = renderPicker;
+  renderPicker = function() {
+    originalRenderPicker();
+    if (photos.length > 0) {
+      enhanceControls.style.display = 'flex';
+      enhanceActions.style.display = 'flex';
+    } else {
+      enhanceControls.style.display = 'none';
+      enhanceActions.style.display = 'none';
+    }
+  };
+
   function renderPreview() {
     const price = Number($('#sfPrice').value) || 0;
-    const rate = settings.commissionRate;
-    const fee = Math.round(price * rate / 100);
+    const buyerFee = Math.round(price * 0.05); // 5% buyer commission
+    const sellerFee = Math.round(price * 0.05); // 5% seller commission
+    const buyerPays = price + buyerFee;
+    const sellerReceives = price - sellerFee;
     $('#sellPreview').innerHTML = price >= 100 ? `
-      <h4>💰 What buyers will see</h4>
+      <h4>💰 Transaction breakdown (5% buyer / 5% seller)</h4>
       <dl>
         <dt>Your price tag</dt><dd>${naira(price)}</dd>
-        <dt>Commission (${rate}%)</dt><dd>${naira(fee)}</dd>
-        <div class="grand"><dt>Buyer pays</dt><dd>${naira(price + fee)}</dd></div>
+        <dt>Buyer commission (5%)</dt><dd>${naira(buyerFee)}</dd>
+        <div class="grand"><dt>Buyer pays</dt><dd>${naira(buyerPays)}</dd></div>
+        <dt>Seller commission (5%)</dt><dd>−${naira(sellerFee)}</dd>
+        <div class="grand"><dt>You receive</dt><dd>${naira(sellerReceives)}</dd></div>
       </dl>` : `
-      <h4>💰 What buyers will see</h4>
-      <dl><dt>Your price tag</dt><dd>—</dd><dt>Commission (${rate}%)</dt><dd>—</dd><div class="grand"><dt>Buyer pays</dt><dd>Enter a price to preview</dd></div></dl>`;
+      <h4>💰 Transaction breakdown (5% buyer / 5% seller)</h4>
+      <dl><dt>Your price tag</dt><dd>—</dd><dt>Buyer commission (5%)</dt><dd>—</dd><div class="grand"><dt>Buyer pays</dt><dd>Enter a price to preview</dd></div></dl>`;
   }
   $('#sfPrice').oninput = renderPreview;
   renderPreview();
@@ -1054,6 +1224,12 @@ async function viewSell() {
     btn.disabled = true; btn.textContent = 'Publishing…';
     try {
       const phone = $('#sfPhone').value.trim();
+      const uploadPhotos = await Promise.all(photos.map(p => enhanceImageDataUrl(
+        p,
+        Number(brightnessSlider.value),
+        Number(contrastSlider.value),
+        Number(saturationSlider.value)
+      )));
       if (phone && me.phone !== phone) {
         await api('/api/profile', { method: 'PATCH', body: { phone } }).catch(() => {});
         me.phone = phone;
@@ -1066,7 +1242,8 @@ async function viewSell() {
           condition: $('#sfCond').value,
           description: $('#sfDesc').value.trim(),
           paymentNote: $('#sfPay').value.trim(),
-          photos
+          photos: uploadPhotos,
+          videoUrl: video || null
         }
       });
       toast('Listing published! 🎉');
@@ -1102,6 +1279,35 @@ function compressImage(file) {
       };
       img.src = fr.result;
     };
+    fr.readAsDataURL(file);
+  });
+}
+
+function enhanceImageDataUrl(dataUrl, brightness = 100, contrast = 100, saturation = 100) {
+  if (brightness === 100 && contrast === 100 && saturation === 100) return Promise.resolve(dataUrl);
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const cv = document.createElement('canvas');
+      cv.width = img.naturalWidth || img.width;
+      cv.height = img.naturalHeight || img.height;
+      const ctx = cv.getContext('2d');
+      ctx.filter = `brightness(${brightness}%) contrast(${contrast}%) saturate(${saturation}%)`;
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      resolve(cv.toDataURL('image/jpeg', 0.86));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+function compressVideo(file) {
+  return new Promise((resolve, reject) => {
+    if (!/^video\/(mp4|webm|quicktime)$/.test(file.type)) return reject(new Error('Only MP4, WebM or MOV videos are allowed.'));
+    if (file.size > 50 * 1024 * 1024) return reject(new Error('Video too large (max 50MB).'));
+    const fr = new FileReader();
+    fr.onerror = () => reject(new Error('Could not read that video.'));
+    fr.onload = () => resolve(fr.result);
     fr.readAsDataURL(file);
   });
 }
@@ -1158,6 +1364,13 @@ async function viewMyListings() {
   bindCards();
 }
 
+function deliveryDetailsHtml(b) {
+  return `<div class="delivery-box" style="margin-top:8px;padding:10px;background:#eef3ee;border:1px solid #c9d8c9;border-radius:10px"><strong>📍 Delivery details (shared ${timeAgo(b.deliveryDetails.providedAt)})</strong><p style="margin:4px 0 0">${esc(b.deliveryDetails.phone)}</p><p style="margin:4px 0 0">${esc(b.deliveryDetails.time)}</p><p style="margin:4px 0 0">${esc(b.deliveryDetails.location)}</p></div>`;
+}
+function deliveryFormHtml(b) {
+  return `<form id="ddForm-${esc(b.id)}" style="margin-top:8px"><div class="form-field" style="margin-bottom:6px"><label>Your phone / WhatsApp</label><input id="ddPhone-${esc(b.id)}" type="text" maxlength="25" placeholder="080…" required></div><div class="form-field" style="margin-bottom:6px"><label>Agreed delivery time</label><input id="ddTime-${esc(b.id)}" type="text" maxlength="80" placeholder="e.g. Tomorrow 4pm, Hostel B gate" required></div><div class="form-field" style="margin-bottom:8px"><label>Delivery location / meetup point</label><input id="ddLoc-${esc(b.id)}" type="text" maxlength="200" placeholder="e.g. Faculty car park, near security post" required></div><button class="button button-primary button-small" type="button" data-ddsubmit="${esc(b.id)}">📋 Send delivery details to buyer</button></form>`;
+}
+
 /* ---------------- view: bookings ---------------- */
 async function viewBookings() {
   const [d, fc] = await Promise.all([
@@ -1191,10 +1404,14 @@ async function viewBookings() {
         ${side === 'buyer' && b.status === 'active' ? `
           <button class="button button-primary button-small" data-bk="paid" data-id="${esc(b.id)}">✅ I have paid</button>
           <button class="button button-quiet button-small" data-bk="cancel" data-id="${esc(b.id)}">Cancel</button>` : ''}
+        ${side === 'buyer' && b.status === 'overdue' ? `
+          <button class="button button-danger button-small" data-bk="request_refund" data-id="${esc(b.id)}">↩ Request refund from admin</button>
+          <p style="font-size:11px;color:var(--muted);margin-top:6px">24 hours have passed since you recorded payment and the item still shows as not delivered. The administrator will review and can refund your escrow.</p>` : ''}
         ${side === 'buyer' && (b.status === 'paid' || b.status === 'delivered') ? `
-          <button class="button button-primary button-small" data-release2="${esc(b.id)}" data-price="${b.price}" data-fee="${b.commission}" data-total="${b.total}" data-title="${esc(b.itemTitle)}">✅ Confirm received</button>
+          <button class="button button-primary button-small" data-release2="${esc(b.id)}" data-price="${b.price}" data-fee="${b.commission}" data-seller="${b.sellerReceives || (Number(b.price) - Number(b.sellerCommission || b.commission))}" data-seller-fee="${b.sellerCommission || b.commission}" data-total="${b.total}" data-title="${esc(b.itemTitle)}">✅ Confirm received</button>
           ${!kase ? `<button class="button button-danger button-small" data-report="${esc(b.id)}" data-itemtitle="${esc(b.itemTitle)}">⚠ Report</button>` : ''}` : ''}
         ${side === 'seller' && b.status === 'paid' ? `
+          <div style="margin-top:8px">${b.deliveryDetails ? deliveryDetailsHtml(b) : deliveryFormHtml(b)}</div>
           <button class="button button-primary button-small" data-bk="delivered" data-id="${esc(b.id)}">📦 Mark delivered</button>` : ''}
         ${side === 'seller' && b.status === 'active' ? `
           <button class="button button-danger button-small" data-bk="decline" data-id="${esc(b.id)}">Decline</button>` : ''}
@@ -1220,12 +1437,29 @@ async function viewBookings() {
         paid: 'Payment recorded — held safely in escrow. 🔒',
         delivered: 'Marked as delivered — waiting for the buyer to confirm.',
         decline: 'Booking declined. Item released.',
-        cancel: 'Booking cancelled. Item released.'
+        cancel: 'Booking cancelled. Item released.',
+        request_refund: 'Refund request sent to the administrator. ⏳'
       }[b.dataset.bk]);
       viewBookings();
     } catch (e) { toast(e.message, true); }
   });
-  $$('[data-release2]').forEach(b => b.onclick = () => confirmRelease({ release: b.dataset.release2, price: b.dataset.price, fee: b.dataset.fee, total: b.dataset.total }, b.dataset.title));
+  $$('[data-ddsubmit]').forEach(b => b.onclick = async () => {
+    const id = b.dataset.ddsubmit;
+    try {
+      await api('/api/bookings/' + id, {
+        method: 'PATCH',
+        body: {
+          action: 'provide_delivery_details',
+          phone: $('#ddPhone-' + id).value,
+          time: $('#ddTime-' + id).value,
+          location: $('#ddLoc-' + id).value
+        }
+      });
+      toast('Delivery details sent to the buyer. 📋');
+      viewBookings();
+    } catch (e) { toast(e.message, true); }
+  });
+  $$('[data-release2]').forEach(b => b.onclick = () => confirmRelease({ release: b.dataset.release2, price: b.dataset.price, fee: b.dataset.fee, seller: b.dataset.seller, sellerFee: b.dataset.sellerFee, total: b.dataset.total }, b.dataset.title));
   $$('[data-report]').forEach(b => b.onclick = () => confirmReport(b.dataset.report, b.dataset.itemtitle));
   $$('[data-msgto]').forEach(b => b.onclick = () => nav('messages', b.dataset.msgto, 'item=' + b.dataset.msgitem));
 }
@@ -1595,6 +1829,7 @@ async function viewAdmin() {
   const [d, fx] = await Promise.all([api('/api/admin/data'), api('/api/vicx/data').catch(() => null)]);
   const s = d.stats;
   const finance = fx ? fx.finance : { commissionBalance: 0, escrowHeld: 0, withdrawals: [], companyLedger: [] };
+  const refundRequests = d.refundRequests || [];
   const secBanner = fx && fx.adminDefaultPassword ? `
     <div style="margin:0 0 16px;background:#fdeeee;border:1px solid #f2cec7;color:#a84436;border-radius:14px;padding:14px 17px;font-size:12.5px;line-height:1.55">
       <b>⚠️ Security warning — default admin password.</b> The admin account still uses the
@@ -1647,6 +1882,22 @@ async function viewAdmin() {
       </tr>`).join('')}</tbody>
     </table>` : ''}
     <div id="wdActions"></div>
+    ${refundRequests.length ? `
+    <div class="section-heading" style="margin-top:26px"><div><span class="eyebrow" style="color:#a84436"><i style="background:#a84436;box-shadow:0 0 0 4px rgba(168,68,54,.15)"></i>Refund requests</span><h2>24-hour non-delivery refunds</h2><p>Buyers requested a refund because the seller did not deliver within 24 hours. Only you can authorize the refund.</p></div></div>
+    <table class="admin-table" style="margin-bottom:10px">
+      <thead><tr><th>Item</th><th>Buyer</th><th>Amount</th><th>Payment</th><th>Requested</th><th></th></tr></thead>
+      <tbody>${refundRequests.map(r => `<tr>
+        <td><strong>${esc(r.itemTitle)}</strong><br><small style="color:var(--muted)">${esc(r.deliveryDetails ? 'Delivery details provided' : 'No delivery details provided')}</small></td>
+        <td><strong>${esc(r.buyerName)}</strong><br><small style="color:var(--muted)">${esc(r.buyerEmail)}</small></td>
+        <td><b>${naira(r.total)}</b></td>
+        <td>${timeAgo(r.paidAt)}</td>
+        <td>${timeAgo(r.refundRequestedAt)}</td>
+        <td>
+          <button class="button button-primary button-small" data-rr="authorize_refund" data-id="${esc(r.id)}">✅ Authorize refund</button>
+          <button class="button button-danger button-small" data-rr="deny_refund" data-id="${esc(r.id)}">Deny</button>
+        </td>
+      </tr>`).join('')}</tbody>
+    </table>` : ''}
     <div class="form-card" style="max-width:none;margin-bottom:26px">
       <span class="eyebrow"><i></i>Settings</span>
       <h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0 12px">Commission rate</h2>
@@ -1691,6 +1942,18 @@ async function viewAdmin() {
       viewAdmin();
     } catch (e) { toast(e.message, true); }
   });
+  $$('[data-rr]').forEach(b => b.onclick = async () => {
+    const action = b.dataset.rr;
+    const label = action === 'authorize_refund'
+      ? 'Authorize refunding this buyer? Their escrow payment will be returned.'
+      : 'Deny this refund request? The money stays in escrow.';
+    if (!confirm(label)) return;
+    try {
+      await api('/api/admin/refunds/' + b.dataset.id, { method: 'PATCH', body: { action } });
+      toast(action === 'authorize_refund' ? 'Refund authorized — buyer has been paid back.' : 'Refund request denied.');
+      viewAdmin();
+    } catch (e) { toast(e.message, true); }
+  });
   $$('[data-adm-del]').forEach(b => b.onclick = async () => {
     if (!confirm('Remove this listing?')) return;
     try { await api('/api/items/' + b.dataset.admDel, { method: 'DELETE' }); toast('Listing removed.'); viewAdmin(); }
@@ -1703,20 +1966,21 @@ function viewTerms() {
   $('#screen').innerHTML = `
   <div class="page-shell">
     <div class="page-intro">
-      <span class="eyebrow"><i></i>Legal · Version 1.1</span>
+      <span class="eyebrow"><i></i>Legal · Version 1.3</span>
       <h1>Terms &amp; Conditions</h1>
-      <p>The rules of CRI Campus Thrift Hub. By creating an account you agree to everything on this page — including <b>VICX</b>, our anti-fraud tracking system. If you do not agree, please do not create an account.</p>
+      <p>The rules of CRI Campus Thrift Hub, operated by Classic Resource Innovation Ltd. By creating an account you agree to everything on this page — including the <b>5% buyer fee, 5% seller fee and VICX</b> anti-fraud tracking system. If you do not agree, please do not create an account.</p>
     </div>
     <div class="policy-card">
       <h2>1. About the market</h2>
-      <p>CRI Campus Thrift Hub is a student marketplace operated by CRI — Classic Resource Innovation Ltd. It connects student sellers with student buyers of fairly-used items. The platform arranges listings, bookings and messages; it does not own the items and does not process payments unless stated.</p>
+      <p>CRI Campus Thrift Hub is a student marketplace operated by CRI — Classic Resource Innovation Ltd. It connects student sellers with student buyers of fairly-used items. The platform arranges listings, bookings, escrow and messages; it does not own the items. Where Paystack is enabled, payment is processed through Paystack and governed by the escrow rules below.</p>
       <h2>2. Your account</h2>
       <p>You must provide your real full name, a valid email address, and — optionally but recommended — a phone number. One account per person. You are responsible for keeping your password safe and for everything done through your account.</p>
       <h2>3. Trading rules</h2>
       <p>List only legal items you truly own, describe them honestly, and price them fairly. Prohibited: stolen goods, counterfeit items, weapons, drugs, and any form of payment scam. Misleading listings will be removed and repeat offenders suspended.</p>
-      <h2>4. Commission and bookings</h2>
-      <p>Every sale carries a marketplace commission, shown on each listing together with the seller's price tag. When a buyer books an item, it is reserved for them for 24 hours; if payment is not recorded within that window the booking expires and the item is released. Completed purchases are stamped with the official SOLD seal.</p>
-      <h2>5. VICX — anti-fraud tracking</h2>
+      <h2>4. Commission, escrow and bookings</h2>
+      <p>Every transaction has a <b>5% buyer commission</b> added to the item price and a separate <b>5% seller commission</b> deducted from the seller's payout. For example, a ₦10,000 item means the buyer pays ₦10,500, the seller receives ₦9,500 after delivery is confirmed, and CRI receives ₦1,000 total commission. The exact breakdown is shown before booking.</p>
+      <p>When a buyer books an item, it is reserved for 24 hours. After the buyer records payment, the money is held in escrow: the seller can see payment but cannot withdraw it. The seller must promptly provide a phone number, delivery time and meeting location. The seller is paid only after the buyer confirms receipt. If delivery has not happened within 24 hours of payment, the buyer may request a refund; <b>only an administrator can authorize that refund</b>. Completed purchases are stamped with the official SOLD seal.</p>
+      <h2>5. VICX — anti-fraud tracking and disclosure</h2>
       <p>To protect honest students from fraud and misconduct, our <b>VICX</b> system (Verified Identity &amp; Connection eXchange) records, for every account:</p>
       <ul>
         <li>the <b>phone number</b> on the account;</li>
@@ -2018,7 +2282,7 @@ function viewPrivacy() {
       <h2>4. Your choices</h2>
       <p>You can edit your profile, change your password, or delete your listings at any time from your account page. To have your account erased completely, contact the marketplace administrator.</p>
       <h2>5. Trading safely</h2>
-      <p>CRI Campus Thrift Hub connects buyers and sellers but does not process payments or guarantee items. Meet in public campus locations, inspect items before paying, and keep agreements inside the app's messages.</p>
+      <p>CRI Campus Thrift Hub connects buyers and sellers and, where Paystack is enabled, routes payments through Paystack escrow. We do not own the items or guarantee their condition. Meet in public campus locations, inspect items before confirming receipt, and keep agreements inside the app's messages.</p>
     </div>
   </div>`;
 }
@@ -2083,6 +2347,17 @@ window.addEventListener('hashchange', route);
     settings = s;
     me = m.user;
     isAdmin = !!m.admin;
+    const paymentReference = new URL(window.location.href).searchParams.get('paystack_reference');
+    if (paymentReference && me) {
+      try {
+        await api('/api/payments/verify', { method: 'POST', body: { reference: paymentReference } });
+        history.replaceState({}, '', window.location.pathname + window.location.hash);
+        setTimeout(() => toast('Paystack payment verified — your money is now protected in escrow. 🔒'), 100);
+      } catch (e) {
+        history.replaceState({}, '', window.location.pathname + window.location.hash);
+        setTimeout(() => toast(e.message, true), 100);
+      }
+    }
   } catch (e) { console.error(e); }
   renderNav();
   route();

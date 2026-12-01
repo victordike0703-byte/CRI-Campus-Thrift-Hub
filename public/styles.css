@@ -622,3 +622,31 @@ html[data-theme="dark"] .stat-icon,html[data-theme="dark"] .how-num{box-shadow:i
   .modal{animation:none}
   .tilting .item-photo img{transform:none}
 }
+
+/* ---------- password show/hide toggle ---------- */
+.password-wrapper{position:relative;display:flex;align-items:center}
+.password-wrapper input{flex:1;padding-right:48px}
+.password-toggle{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;font-size:18px;padding:6px 8px;cursor:pointer;opacity:.7;transition:opacity .2s}
+.password-toggle:hover{opacity:1}
+
+/* ---------- video upload ---------- */
+.video-picker{border:2px dashed var(--line);border-radius:12px;padding:20px;text-align:center;background:var(--surface-2);transition:border-color .2s}
+.video-picker:hover{border-color:var(--green2)}
+.video-picker.has-video{border-style:solid;border-color:var(--green2)}
+.video-preview{max-width:100%;max-height:200px;border-radius:8px;margin-bottom:12px}
+.video-info{font-size:13px;color:var(--muted);margin-top:8px}
+.video-remove{background:var(--red);color:#fff;border:none;padding:6px 12px;border-radius:6px;font-size:13px;cursor:pointer;margin-top:8px}
+.video-remove:hover{opacity:.9}
+
+/* ---------- image enhancement ---------- */
+.enhance-controls{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px;padding:12px;background:var(--surface-2);border-radius:8px}
+.enhance-control{display:flex;align-items:center;gap:8px;font-size:13px}
+.enhance-control label{min-width:70px;font-weight:600}
+.enhance-control input[type="range"]{width:120px}
+.enhance-control span{min-width:40px;text-align:right;font-variant-numeric:tabular-nums}
+.enhance-actions{display:flex;gap:8px;margin-top:12px}
+.enhance-btn{background:var(--surface);border:1px solid var(--line);padding:6px 12px;border-radius:6px;font-size:13px;cursor:pointer;transition:all .2s}
+.enhance-btn:hover{border-color:var(--green2);background:var(--mint)}
+.enhance-btn.active{background:var(--green);color:#fff;border-color:var(--green)}
+.item-video{display:block;width:100%;max-height:420px;margin-top:12px;border-radius:12px;background:#101712}
+.item-video-card{overflow:hidden}

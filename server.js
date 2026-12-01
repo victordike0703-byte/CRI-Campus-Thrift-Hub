@@ -15,6 +15,7 @@ const crypto = require('crypto');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY || '';
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !SUPABASE_ANON_KEY) {
   console.error('!! FATAL: Missing Supabase env vars on Render.');
@@ -40,6 +41,14 @@ function toSnake(obj) {
     );
   }
   return obj;
+}
+
+// PostgREST filters are query strings, so convert only field names before "=".
+// This keeps values, operators, nested or()/and() expressions and order clauses intact.
+function toSnakeFilter(filter) {
+  return String(filter || '').replace(/([A-Za-z][A-Za-z0-9_]*)(?==)/g, key =>
+    key.replace(/([A-Z])/g, '_$1').toLowerCase()
+  );
 }
 
 /* ---------------- Supabase REST client (zero dependency) ---------------- */
@@ -75,6 +84,18 @@ const sb = {
   upsert: (table, body) => sbRequest('POST', table, toSnake(body), true)
 };
 
+async function paystackRequest(method, endpoint, body) {
+  if (!PAYSTACK_SECRET_KEY) throw new Error('Paystack is not configured on the server.');
+  const response = await fetch(`https://api.paystack.co${endpoint}`, {
+    method,
+    headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.status === false) throw new Error(data.message || `Paystack request failed (${response.status}).`);
+  return data;
+}
+
 const TABLES = {
   profiles: 'profiles',
   walletLedger: 'wallet_ledger',
@@ -94,12 +115,12 @@ const TABLES = {
 
 /* ---------------- DB helpers ---------------- */
 async function dbFind(table, filter = '', select = '*') {
-  const rows = await sb.select(table, select + (filter ? `&${filter}` : ''));
+  const rows = await sb.select(table, select + (filter ? `&${toSnakeFilter(filter)}` : ''));
   return toCamel(rows || []);
 }
 
 async function dbFindOne(table, filter, select = '*') {
-  const rows = await sb.select(table, select + `&${filter}&limit=1`);
+  const rows = await sb.select(table, select + `&${toSnakeFilter(filter)}&limit=1`);
   const arr = toCamel(rows || []);
   return arr[0] || null;
 }
@@ -110,15 +131,23 @@ async function dbInsert(table, body) {
 }
 
 async function dbUpdate(table, filter, body) {
-  const rows = await sb.update(table, filter, body);
+  const rows = await sb.update(table, toSnakeFilter(filter), body);
   return toCamel(rows || []);
 }
 
 async function dbDelete(table, filter) {
-  await sb.delete(table, filter);
+  await sb.delete(table, toSnakeFilter(filter));
 }
 
 async function dbUpsert(table, body) {
+  // The server uses service_role, but PostgREST still needs an explicit conflict
+  // strategy. Handle the two keyed records used by this app without relying on
+  // a database-specific upsert header.
+  const keyField = table === 'settings' ? 'key' : table === 'ip_locations' ? 'ip' : null;
+  if (keyField && body && body[keyField] != null) {
+    const existing = await dbFindOne(table, `${keyField}=eq.${encodeURIComponent(body[keyField])}`);
+    if (existing) return dbUpdate(table, `${keyField}=eq.${encodeURIComponent(body[keyField])}`, body);
+  }
   const rows = await sb.insert(table, body);
   return toCamel(rows || []);
 }
@@ -153,7 +182,7 @@ async function createSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const createdAt = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 30 * 86400 * 1000).toISOString();
-  await dbInsert(TABLES.sessions, { id: uid('s'), profileId: userId, token, createdAt, expiresAt });
+  await dbInsert(TABLES.sessions, { profileId: userId, token, createdAt, expiresAt });
   return token;
 }
 function parseCookies(req) {
@@ -248,7 +277,7 @@ async function logVicx(userId, email, event, req, note) {
   const ua = String(req.headers['user-agent'] || '').slice(0, 250);
   const ip = clientIp(req);
   await dbInsert(TABLES.vicxEvents, {
-    id: uid('vx'), profileId: userId || null, email, event, ip,
+    profileId: userId || null, email, event, ip,
     userAgent: ua, device: parseDevice(ua), deviceId: deviceId(req),
     note: note ? String(note).slice(0, 220) : null,
     at: new Date().toISOString()
@@ -294,7 +323,7 @@ async function companyWallet() {
 }
 async function ledgerAdd(profileId, type, amount, note) {
   await dbInsert(TABLES.walletLedger, {
-    id: uid('lg'), profileId, type, amount,
+    profileId, type, amount,
     note: String(note || '').slice(0, 140),
     createdAt: new Date().toISOString()
   });
@@ -321,7 +350,8 @@ async function releaseEscrow(bookingId, how) {
   await ledgerAdd(bk.sellerId, 'seller_commission', -sellerCommission, `Seller commission 5% — booking ${bookingId}`);
   const c = await companyWallet();
   await companyLedgerAdd('commission', sellerCommission, `Seller commission — booking ${bookingId}`);
-  if (bk.buyerCommission) await companyLedgerAdd('commission', bk.buyerCommission, `Buyer commission — booking ${bookingId}`);
+  const buyerCommission = Number(bk.buyerCommission ?? bk.commission ?? Math.round(bk.price * 0.05));
+  if (buyerCommission) await companyLedgerAdd('commission', buyerCommission, `Buyer commission — booking ${bookingId}`);
   await dbUpdate(TABLES.items, `id=eq.${bk.itemId}`, { status: 'sold', updatedAt: new Date().toISOString() });
 }
 async function refundEscrow(bookingId, why) {
@@ -333,12 +363,14 @@ async function refundEscrow(bookingId, why) {
 
 /* ---------------- image/video upload to Supabase Storage ---------------- */
 async function saveDataUrl(dataUrl, bucket = 'item-photos') {
-  const m = /^(?:image|video)\/(?:jpeg|png|webp|gif|mp4|webm|ogg);base64,(.+)$/.exec(String(dataUrl || ''));
-  if (!m) throw new Error('Only JPG, PNG, WEBP, GIF, MP4, WEBM or OGG files are allowed.');
+  const m = /^data:(image\/(?:jpeg|png|webp|gif)|video\/(?:mp4|webm|ogg|quicktime));base64,(.+)$/i.exec(String(dataUrl || ''));
+  if (!m) throw new Error('Only JPG, PNG, WEBP, GIF, MP4, WEBM or MOV files are allowed.');
+  const contentType = m[1].toLowerCase();
   const buf = Buffer.from(m[2], 'base64');
-  if (buf.length > 10 * 1024 * 1024) throw new Error('Each file must be under 10MB.');
-  const contentType = m[1];
-  const ext = contentType === 'image/jpeg' ? '.jpg' : contentType === 'image/png' ? '.png' : contentType === 'image/webp' ? '.webp' : contentType === 'image/gif' ? '.gif' : contentType === 'video/mp4' ? '.mp4' : contentType === 'video/webm' ? '.webm' : '.ogg';
+  const isVideo = contentType.startsWith('video/');
+  const maxBytes = isVideo ? 50 * 1024 * 1024 : 10 * 1024 * 1024;
+  if (buf.length > maxBytes) throw new Error(`Each ${isVideo ? 'video' : 'image'} must be under ${isVideo ? 50 : 10}MB.`);
+  const ext = contentType === 'image/jpeg' ? '.jpg' : contentType === 'image/png' ? '.png' : contentType === 'image/webp' ? '.webp' : contentType === 'image/gif' ? '.gif' : contentType === 'video/mp4' ? '.mp4' : contentType === 'video/webm' ? '.webm' : contentType === 'video/quicktime' ? '.mov' : '.ogg';
   const name = `${bucket === 'item-photos' ? 'img' : 'vid'}_${crypto.randomBytes(8).toString('hex')}${ext}`;
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${bucket}/${name}`, {
     method: 'POST',
@@ -359,7 +391,7 @@ async function saveDataUrl(dataUrl, bucket = 'item-photos') {
 
 /* ---------------- constants ---------------- */
 const PORT = process.env.PORT || 3000;
-const MAX_BODY = 26 * 1024 * 1024;
+const MAX_BODY = 100 * 1024 * 1024;
 const MAX_PHOTOS = 4;
 const TNC_VERSION = '1.3';
 const ESCROW_AUTO_RELEASE_MS = 72 * 3600 * 1000;
@@ -377,6 +409,29 @@ const CATEGORIES = [
 ];
 const CONDITIONS = ['Like new', 'Fairly used', 'Heavily used'];
 
+/* ---------------- configured administrator ---------------- */
+async function ensureConfiguredAdmin() {
+  const email = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const password = String(process.env.ADMIN_PASSWORD || '');
+  if (!email || !password) {
+    console.warn('ADMIN_EMAIL/ADMIN_PASSWORD not set; no admin account was seeded.');
+    return;
+  }
+  const existing = await dbFindOne(TABLES.profiles, `email=eq.${encodeURIComponent(email)}`);
+  if (existing) {
+    if (existing.role !== 'admin') await dbUpdate(TABLES.profiles, `id=eq.${existing.id}`, { role: 'admin', suspended: false, updatedAt: new Date().toISOString() });
+    return;
+  }
+  const { salt, hash } = hashPassword(password);
+  await dbInsert(TABLES.profiles, {
+    name: 'CRI Administrator', email, passwordHash: hash, passwordSalt: salt,
+    role: 'admin', bio: '', phone: '', avatar: null, walletBalance: 0,
+    flagged: false, tncVersion: TNC_VERSION, tncAgreedAt: new Date().toISOString(),
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+  });
+  console.log('Seeded admin account from ADMIN_EMAIL.');
+}
+
 /* ---------------- public shapes ---------------- */
 async function publicUser(u, full) {
   if (!u) return null;
@@ -389,16 +444,43 @@ async function itemOut(it) {
   const buyerCommission = Math.round(it.price * 0.05);
   const sellerCommission = Math.round(it.price * 0.05);
   const booking = it.status === 'booked'
-    ? await dbFindOne(TABLES.bookings, `itemId=eq.${it.id}&status=in.(active,paid)`) : null;
+    ? await dbFindOne(TABLES.bookings, `itemId=eq.${it.id}&status=in.(active,paid,delivered,overdue,refund_requested)`) : null;
+  const totalBuyerPays = it.price + buyerCommission;
+  const sellerReceives = it.price - sellerCommission;
   return {
     ...it,
+    // Keep the clear split fields and the legacy aliases used by the SPA.
     buyerCommission,
     sellerCommission,
-    totalBuyerPays: it.price + buyerCommission,
-    sellerReceives: it.price - sellerCommission,
+    commission: buyerCommission,
+    totalBuyerPays,
+    total: totalBuyerPays,
+    sellerReceives,
     seller: await publicUser(seller),
     bookingId: booking ? booking.id : null,
     bookedExpiresAt: booking ? booking.expiresAt : null
+  };
+}
+
+async function bookingOut(b) {
+  const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
+  const buyer = await dbFindOne(TABLES.profiles, `id=eq.${b.buyerId}`);
+  const seller = await dbFindOne(TABLES.profiles, `id=eq.${b.sellerId}`);
+  const commission = Number(b.commission ?? b.buyerCommission ?? Math.round(Number(b.price || 0) * 0.05));
+  const total = Number(b.total ?? (Number(b.price || 0) + commission));
+  const expiresAtMs = b.expiresAt ? new Date(b.expiresAt).getTime() : 0;
+  return {
+    ...b,
+    commission,
+    buyerCommission: Number(b.buyerCommission ?? commission),
+    sellerCommission: Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05)),
+    sellerReceives: Number(b.price || 0) - Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05)),
+    total,
+    itemTitle: item ? item.title : 'Removed item',
+    itemPhotos: item && Array.isArray(item.photos) ? item.photos : [],
+    buyer: await publicUser(buyer),
+    seller: await publicUser(seller),
+    remaining: expiresAtMs ? Math.max(0, expiresAtMs - Date.now()) : 0
   };
 }
 
@@ -440,7 +522,7 @@ async function handleApi(req, res, pathname, query) {
     const { salt, hash } = hashPassword(password);
     const nowIso = new Date().toISOString();
     const inserted = await dbInsert(TABLES.profiles, {
-      id: uid('u'), name, email, passwordHash: hash, passwordSalt: salt, role: 'user', bio: '', phone: '', avatar: null,
+      name, email, passwordHash: hash, passwordSalt: salt, role: 'user', bio: '', phone: '', avatar: null,
       tncVersion: TNC_VERSION, tncAgreedAt: nowIso,
       flagged: false,
       walletBalance: 0, location: null,
@@ -491,7 +573,7 @@ async function handleApi(req, res, pathname, query) {
     const b = await readBody(req);
     if (!verifyPassword(b.password || '', me.passwordSalt, me.passwordHash)) return fail(res, 400, 'Password incorrect.');
     await logVicx(me.id, me.email, 'account_deleted', req, 'Self-deleted');
-    await dbInsert(TABLES.deletedAccounts, { id: uid('da'), email: me.email, name: me.name, deletedAt: new Date().toISOString() });
+    await dbInsert(TABLES.deletedAccounts, { email: me.email, name: me.name, deletedAt: new Date().toISOString() });
     await dbUpdate(TABLES.bookings, `sellerId=eq.${me.id}&status=in.(active,paid)`, { status: 'cancelled', closedAt: new Date().toISOString() });
     await dbUpdate(TABLES.bookings, `buyerId=eq.${me.id}&status=in.(active,paid)`, { status: 'cancelled', closedAt: new Date().toISOString() });
     await dbDelete(TABLES.items, `sellerId=eq.${me.id}`);
@@ -507,7 +589,7 @@ async function handleApi(req, res, pathname, query) {
 
   /* ---- settings & stats ---- */
   if (pathname === '/api/settings' && method === 'GET') {
-    return ok(res, { commissionRate: 10, categories: CATEGORIES, conditions: CONDITIONS });
+    return ok(res, { commissionRate: 5, categories: CATEGORIES, conditions: CONDITIONS, paystackEnabled: !!PAYSTACK_SECRET_KEY });
   }
   if (pathname === '/api/stats' && method === 'GET') {
     const available = await dbFind(TABLES.items, `status=eq.available`);
@@ -516,7 +598,7 @@ async function handleApi(req, res, pathname, query) {
       booked: (await dbFind(TABLES.items, `status=eq.booked`)).length,
       students: (await dbFind(TABLES.profiles, `role=eq.user`)).length,
       sold: (await dbFind(TABLES.items, `status=eq.sold`)).length,
-      commissionRate: 10
+      commissionRate: 5
     });
   }
 
@@ -562,8 +644,8 @@ async function handleApi(req, res, pathname, query) {
     if (b.videoUrl) { try { videoUrl = await saveDataUrl(b.videoUrl, 'item-videos'); } catch (e) { return fail(res, 400, e.message); } }
     const nowIso = new Date().toISOString();
     const item = {
-      id: uid('it'), sellerId: me.id, title, description, category, condition,
-      price, commissionRate: 10, photos: savedPhotos, videoUrl,
+      sellerId: me.id, title, description, category, condition,
+      price, commissionRate: 5, photos: savedPhotos, videoUrl,
       paymentNote: String(b.paymentNote || '').trim().slice(0, 120),
       status: 'available', createdAt: nowIso, updatedAt: nowIso
     };
@@ -581,7 +663,7 @@ async function handleApi(req, res, pathname, query) {
       const seller = await dbFindOne(TABLES.profiles, `id=eq.${item.sellerId}`);
       if (seller) out.seller = { ...out.seller, phone: seller.phone || '' };
       if (item.status === 'booked') {
-        const bk = await dbFindOne(TABLES.bookings, `itemId=eq.${item.id}&status=in.(active,paid)`);
+        const bk = await dbFindOne(TABLES.bookings, `itemId=eq.${item.id}&status=in.(active,paid,delivered,overdue,refund_requested)`);
         if (bk) out.booking = {
           id: bk.id, status: bk.status, expiresAt: bk.expiresAt, paidAt: bk.paidAt,
           isMine: !!(me && bk.buyerId === me.id), isSeller: !!(me && bk.sellerId === me.id),
@@ -638,7 +720,7 @@ async function handleApi(req, res, pathname, query) {
   /* ---- messages ---- */
   if (pathname === '/api/messages/threads' && method === 'GET') {
     if (!me) return fail(res, 401, 'Please sign in.');
-    const messages = await dbFind(TABLES.messages, `or(fromId=eq.${me.id},toId=eq.${me.id})&order=created_at.desc`);
+    const messages = await dbFind(TABLES.messages, `or=(from_id.eq.${me.id},to_id.eq.${me.id})&order=created_at.desc`);
     const map = {};
     for (const msg of messages) {
       const other = msg.toId === me.id ? msg.fromId : msg.toId;
@@ -658,8 +740,8 @@ async function handleApi(req, res, pathname, query) {
     const withId = query.get('with');
     const other = await dbFindOne(TABLES.profiles, `id=eq.${withId}`);
     if (!other) return fail(res, 404, 'User not found.');
-    const convo = await dbFind(TABLES.messages, `or(and(fromId=eq.${me.id},toId=eq.${withId}),and(fromId=eq.${withId},toId=eq.${me.id}))&order=created_at.asc`);
-    await dbUpdate(TABLES.messages, `fromId=eq.${withId}&toId=eq.${me.id}&read=eq.false`, { read: true });
+    const convo = await dbFind(TABLES.messages, `or=(and(from_id.eq.${me.id},to_id.eq.${withId}),and(from_id.eq.${withId},to_id.eq.${me.id}))&order=created_at.asc`);
+    await dbUpdate(TABLES.messages, `from_id=eq.${withId}&to_id=eq.${me.id}&read=eq.false`, { read: true });
     return ok(res, { messages: convo, user: await publicUser(other) });
   }
 
@@ -673,11 +755,78 @@ async function handleApi(req, res, pathname, query) {
     if (!body) return fail(res, 400, 'Type a message.');
     let itemId = null;
     if (b.itemId && await dbFindOne(TABLES.items, `id=eq.${b.itemId}`)) itemId = b.itemId;
-    const msg = await dbInsert(TABLES.messages, { id: uid('m'), fromId: me.id, toId: to.id, itemId, body, createdAt: new Date().toISOString(), read: false });
+    const msg = await dbInsert(TABLES.messages, { fromId: me.id, toId: to.id, itemId, body, createdAt: new Date().toISOString(), read: false });
     return ok(res, { message: msg[0] });
   }
 
+  /* ---- Paystack checkout (optional until PAYSTACK_SECRET_KEY is added) ---- */
+  if (pathname === '/api/payments/initialize' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    if (!PAYSTACK_SECRET_KEY) return fail(res, 503, 'Paystack is not configured yet. Add PAYSTACK_SECRET_KEY in Render.');
+    const body = await readBody(req);
+    const booking = await dbFindOne(TABLES.bookings, `id=eq.${body.bookingId}`);
+    if (!booking || booking.buyerId !== me.id) return fail(res, 404, 'Booking not found.');
+    if (booking.status !== 'active') return fail(res, 400, 'This booking is no longer awaiting payment.');
+    const reference = `cri_${booking.id}_${crypto.randomBytes(5).toString('hex')}`;
+    const host = String(req.headers.host || '').replace(/[^a-zA-Z0-9.:-]/g, '');
+    try {
+      const result = await paystackRequest('POST', '/transaction/initialize', {
+        email: me.email,
+        amount: Number(booking.total) * 100,
+        currency: 'NGN',
+        reference,
+        callback_url: `${isHttps(req) ? 'https' : 'http'}://${host}/?paystack_reference=${encodeURIComponent(reference)}`,
+        metadata: { booking_id: booking.id, platform: 'CRI Campus Thrift Hub' }
+      });
+      return ok(res, { authorizationUrl: result.data.authorization_url, reference });
+    } catch (e) { return fail(res, 502, e.message); }
+  }
+
+  if (pathname === '/api/payments/verify' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    if (!PAYSTACK_SECRET_KEY) return fail(res, 503, 'Paystack is not configured yet.');
+    const body = await readBody(req);
+    const reference = String(body.reference || '').trim().slice(0, 120);
+    if (!reference) return fail(res, 400, 'Payment reference is required.');
+    try {
+      const result = await paystackRequest('GET', `/transaction/verify/${encodeURIComponent(reference)}`);
+      const tx = result.data || {};
+      const bookingId = tx.metadata && tx.metadata.booking_id;
+      const booking = bookingId ? await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`) : null;
+      if (!booking || booking.buyerId !== me.id) return fail(res, 403, 'Payment booking could not be verified.');
+      if (tx.status !== 'success' || Number(tx.amount) !== Number(booking.total) * 100 || tx.currency !== 'NGN') {
+        return fail(res, 400, 'Paystack did not confirm the expected amount.');
+      }
+      if (booking.status === 'active') {
+        const paidAt = new Date();
+        await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'paid', paidAt: paidAt.toISOString(), deliveryDeadline: new Date(paidAt.getTime() + 24 * 3600 * 1000).toISOString(), updatedAt: paidAt.toISOString() });
+        await logVicx(me.id, me.email, 'payment_verified', req, `Paystack ${reference}`);
+      }
+      return ok(res, { ok: true, booking: await bookingOut(await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`)) });
+    } catch (e) { return fail(res, 502, e.message); }
+  }
+
   /* ---- bookings ---- */
+  if (pathname === '/api/bookings' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    let bookings = await dbFind(TABLES.bookings, `or=(buyer_id.eq.${me.id},seller_id.eq.${me.id})&order=created_at.desc`);
+    // Release unpaid 24-hour holds before returning the list.
+    for (const b of bookings) {
+      if (b.status === 'active' && b.expiresAt && new Date(b.expiresAt).getTime() <= Date.now()) {
+        await dbUpdate(TABLES.bookings, `id=eq.${b.id}`, { status: 'expired', closedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+        await dbUpdate(TABLES.items, `id=eq.${b.itemId}`, { status: 'available', updatedAt: new Date().toISOString() });
+        b.status = 'expired';
+      }
+      if (b.status === 'paid' && b.paidAt && Date.now() - new Date(b.paidAt).getTime() >= 24 * 3600 * 1000 && !b.deliveryDetails) {
+        if (b.status !== 'refund_requested') {
+          await dbUpdate(TABLES.bookings, `id=eq.${b.id}`, { status: 'overdue', overdueAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+          b.status = 'overdue';
+        }
+      }
+    }
+    return ok(res, { bookings: await Promise.all(bookings.map(bookingOut)) });
+  }
+
   if (pathname === '/api/bookings' && method === 'POST') {
     if (!me) return fail(res, 401, 'Please sign in.');
     const b = await readBody(req);
@@ -691,7 +840,7 @@ async function handleApi(req, res, pathname, query) {
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + BOOKING_MS).toISOString();
     const booking = {
-      id: uid('b'), itemId: item.id, buyerId: me.id, sellerId: item.sellerId,
+      itemId: item.id, buyerId: me.id, sellerId: item.sellerId,
       price: item.price, buyerCommission, sellerCommission, total,
       status: 'active', createdAt: nowIso, expiresAt, paidAt: null, updatedAt: nowIso
     };
@@ -708,15 +857,33 @@ async function handleApi(req, res, pathname, query) {
     const isBuyer = booking.buyerId === me.id;
     const isSeller = booking.sellerId === me.id;
     if (!isBuyer && !isSeller && me.role !== 'admin') return fail(res, 403, 'Not your booking.');
-    const action = (await readBody(req)).action;
+    const body = await readBody(req);
+    const action = body.action;
     const item = await dbFindOne(TABLES.items, `id=eq.${booking.itemId}`);
     if (action === 'paid' && isBuyer && booking.status === 'active') {
-      await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'paid', paidAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-    } else if (action === 'delivered' && isSeller && booking.status === 'paid') {
+      const paidAt = new Date();
+      await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, {
+        status: 'paid', paidAt: paidAt.toISOString(),
+        deliveryDeadline: new Date(paidAt.getTime() + 24 * 3600 * 1000).toISOString(),
+        updatedAt: paidAt.toISOString()
+      });
+    } else if (action === 'provide_delivery_details' && isSeller && (booking.status === 'paid' || booking.status === 'overdue')) {
+      const phone = String(body.phone || '').trim().slice(0, 25);
+      const time = String(body.time || '').trim().slice(0, 80);
+      const location = String(body.location || '').trim().slice(0, 200);
+      if (!phone || !time || !location) return fail(res, 400, 'Phone, delivery time and location are required.');
+      await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, {
+        deliveryDetails: { phone, time, location, providedAt: new Date().toISOString() },
+        updatedAt: new Date().toISOString()
+      });
+    } else if (action === 'delivered' && isSeller && (booking.status === 'paid' || booking.status === 'overdue')) {
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'delivered', deliveredAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    } else if (action === 'request_refund' && isBuyer && (booking.status === 'overdue' || (booking.status === 'paid' && booking.paidAt && Date.now() - new Date(booking.paidAt).getTime() >= 24 * 3600 * 1000))) {
+      await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'refund_requested', refundRequestedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
     } else if (action === 'release' && isBuyer && (booking.status === 'paid' || booking.status === 'delivered')) {
       await releaseEscrow(booking.id, 'buyer_confirmed');
-      await logVicx(booking.sellerId, null, 'escrow_released', req, `Escrow released — booking ${booking.id}`);
+      const sellerForLog = await dbFindOne(TABLES.profiles, `id=eq.${booking.sellerId}`);
+      await logVicx(booking.sellerId, sellerForLog ? sellerForLog.email : 'unknown', 'escrow_released', req, `Escrow released — booking ${booking.id}`);
     } else if (action === 'cancel' && isBuyer && (booking.status === 'active' || booking.status === 'paid')) {
       if (booking.status === 'paid') await refundEscrow(booking.id, 'buyer cancelled');
       else await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'cancelled', closedAt: new Date().toISOString() });
@@ -747,22 +914,24 @@ async function handleApi(req, res, pathname, query) {
     if (statement.length < 10) return fail(res, 400, 'Describe what happened (10+ chars).');
     const accused = await dbFindOne(TABLES.profiles, `id=eq.${booking.sellerId}`);
     const item = await dbFindOne(TABLES.items, `id=eq.${booking.itemId}`);
-    const kase = {
-      id: uid('fc'), bookingId: booking.id, reporterId: me.id, accusedId: booking.sellerId,
+    const evidence = {
+      accusedName: accused ? accused.name : 'Deleted account',
+      accusedEmail: accused ? accused.email : 'unknown',
+      accusedPhone: accused ? (accused.phone || '') : '',
+      accusedSuspended: accused ? !!accused.suspended : false,
+      ips: [clientIp(req)], devices: [parseDevice(req.headers['user-agent'])], deviceIds: [deviceId(req)].filter(Boolean),
+      ipLocations: {}, linkedAccounts: [], gpsLocation: null, lastSellerMessageAt: null,
+      messagesFromSeller: 0, messagesFromBuyer: 0
+    };
+    const insertedCases = await dbInsert(TABLES.fraudCases, {
+      bookingId: booking.id, reporterId: me.id, accusedId: booking.sellerId,
       itemId: booking.itemId, itemTitle: item ? item.title : 'Removed item',
       amount: booking.total, paidAt: booking.paidAt || booking.createdAt,
-      statement, status: 'open', createdAt: new Date().toISOString(),
-      evidence: {
-        accusedName: accused ? accused.name : 'Deleted account',
-        accusedEmail: accused ? accused.email : 'unknown',
-        accusedPhone: accused ? (accused.phone || '') : '',
-        accusedSuspended: accused ? !!accused.suspended : false,
-        ips: [], devices: [], deviceIds: [], lastSellerMessageAt: null,
-        messagesFromSeller: 0, messagesFromBuyer: 0
-      }
-    };
-    await dbInsert(TABLES.fraudCases, kase);
-    await logVicx(me.id, me.email, 'fraud_reported', req, `Case ${kase.id}`);
+      statement, status: 'open', createdAt: new Date().toISOString()
+    });
+    const kase = { ...(insertedCases[0] || {}), evidence };
+    if (kase.id) await dbInsert(TABLES.fraudCaseEvidence, { caseId: kase.id, ...evidence });
+    await logVicx(me.id, me.email, 'fraud_reported', req, `Case ${kase.id || booking.id}`);
     return ok(res, { case: kase });
   }
 
@@ -793,6 +962,24 @@ async function handleApi(req, res, pathname, query) {
       return fail(res, 400, 'Unknown action.');
     }
     return ok(res, { case: await dbFindOne(TABLES.fraudCases, `id=eq.${kase.id}`) });
+  }
+
+  /* ---- admin: 24-hour refund authorization ---- */
+  if ((m = /^\/api\/admin\/refunds\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
+    if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
+    const booking = await dbFindOne(TABLES.bookings, `id=eq.${m[1]}`);
+    if (!booking) return fail(res, 404, 'Booking not found.');
+    const body = await readBody(req);
+    if (body.action === 'authorize_refund') {
+      if (!['overdue', 'refund_requested'].includes(booking.status)) return fail(res, 400, 'This booking is not awaiting an authorized refund.');
+      await refundEscrow(booking.id, 'administrator authorized non-delivery refund');
+      await dbUpdate(TABLES.items, `id=eq.${booking.itemId}`, { status: 'available', updatedAt: new Date().toISOString() });
+      await logVicx(booking.buyerId, (await dbFindOne(TABLES.profiles, `id=eq.${booking.buyerId}`))?.email || 'unknown', 'escrow_refunded', req, `Admin refund ${booking.id}`);
+    } else if (body.action === 'deny_refund') {
+      if (!['overdue', 'refund_requested'].includes(booking.status)) return fail(res, 400, 'This booking is not awaiting a refund decision.');
+      await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'refund_denied', refundDeniedBy: me.id, refundDeniedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    } else return fail(res, 400, 'Unknown refund action.');
+    return ok(res, { booking: await bookingOut(await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`)) });
   }
 
   /* ---- admin: withdrawals ---- */
@@ -829,9 +1016,9 @@ async function handleApi(req, res, pathname, query) {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
     const b = await readBody(req);
     const rate = money(b.commissionRate);
-    if (!(rate >= 0 && rate <= 50)) return fail(res, 400, 'Commission rate 0-50 percent.');
-    await dbUpsert(TABLES.settings, { key: 'commission_rate', value: { rate }, updatedAt: new Date().toISOString() });
-    return ok(res, { commissionRate: rate });
+    if (rate !== 5) return fail(res, 400, 'CRI Campus Thrift Hub uses a fixed 5% buyer and 5% seller commission split.');
+    await dbUpsert(TABLES.settings, { key: 'commission_rate', value: { rate: 5 }, updatedAt: new Date().toISOString() });
+    return ok(res, { commissionRate: 5 });
   }
 
   /* ---- admin: data ---- */
@@ -873,8 +1060,49 @@ async function handleApi(req, res, pathname, query) {
 
   if (pathname === '/api/vicx/data' && method === 'GET') {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
-    const events = await dbFind(TABLES.vicxEvents, `order=at.desc&limit=120`);
-    return ok(res, { events, stats: { tracked: (await dbFind(TABLES.profiles, '')).length, events: events.length } });
+    const [events, users, cases, blacklist, withdrawals, bookings] = await Promise.all([
+      dbFind(TABLES.vicxEvents, `order=at.desc&limit=120`),
+      dbFind(TABLES.profiles, `order=created_at.desc`),
+      dbFind(TABLES.fraudCases, `order=created_at.desc`),
+      dbFind(TABLES.blacklist, `order=created_at.desc`),
+      dbFind(TABLES.withdrawals, `order=requested_at.desc`),
+      dbFind(TABLES.bookings, `status=in.(paid,delivered)`)
+    ]);
+    const userMap = Object.fromEntries(users.map(u => [u.id, u]));
+    const enrichedEvents = events.map(e => ({ ...e, userName: userMap[e.profileId]?.name || e.email || 'Deleted account' }));
+    const safeCases = cases.map(c => ({
+      ...c,
+      evidence: c.evidence || {
+        accusedName: userMap[c.accusedId]?.name || 'Deleted account',
+        accusedEmail: userMap[c.accusedId]?.email || 'unknown', accusedPhone: userMap[c.accusedId]?.phone || '',
+        accusedSuspended: !!userMap[c.accusedId]?.suspended, ips: [], devices: [], deviceIds: [], linkedAccounts: [],
+        ipLocations: {}, gpsLocation: null, lastSellerMessageAt: null, messagesFromSeller: 0, messagesFromBuyer: 0
+      }
+    }));
+    const financeLedger = (await companyWallet()).ledger || [];
+    const financeWithdrawals = withdrawals.map(w => ({ ...w, userName: w.profileName, email: w.profileEmail }));
+    const commissionEarned = financeLedger.reduce((sum, x) => sum + (Number(x.amount) || 0), 0);
+    const escrowHeld = bookings.reduce((sum, b) => sum + (Number(b.total) || 0), 0);
+    const vicxUsers = users.map(u => {
+      const ue = events.filter(e => e.profileId === u.id);
+      return {
+        ...u,
+        linked: [], failed: ue.filter(e => e.event === 'signin_failed').length,
+        devices: [...new Set(ue.map(e => e.device).filter(Boolean))],
+        deviceIds: [...new Set(ue.map(e => e.deviceId).filter(Boolean))],
+        eventsCount: ue.length,
+        tnc: u.tncVersion ? { version: u.tncVersion, at: u.tncAgreedAt } : null,
+        signupIp: ue.find(e => e.event === 'signup')?.ip || null,
+        lastIp: ue.find(e => e.event === 'signin')?.ip || null,
+        lastAt: ue[0]?.at || null
+      };
+    });
+    return ok(res, {
+      events: enrichedEvents, users: vicxUsers,
+      cases: safeCases, blacklist,
+      stats: { tracked: users.length, events: events.length, openCases: safeCases.filter(c => ['open', 'reviewing'].includes(c.status)).length, blacklisted: blacklist.length },
+      finance: { commissionBalance: commissionEarned, escrowHeld, withdrawals: financeWithdrawals, companyLedger: financeLedger }
+    });
   }
 
   /* ---- wallet ---- */
@@ -894,7 +1122,7 @@ async function handleApi(req, res, pathname, query) {
     if (amount > w.walletBalance) return fail(res, 400, 'Insufficient balance.');
     await ledgerAdd(me.id, 'withdrawal_requested', -amount, 'Withdrawal requested');
     await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, { walletBalance: w.walletBalance - amount, updatedAt: new Date().toISOString() });
-    const inserted = await dbInsert(TABLES.withdrawals, { id: uid('wd'), profileId: me.id, profileName: me.name, profileEmail: me.email, amount, status: 'pending', requestedAt: new Date().toISOString() });
+    const inserted = await dbInsert(TABLES.withdrawals, { profileId: me.id, profileName: me.name, profileEmail: me.email, amount, status: 'pending', requestedAt: new Date().toISOString() });
     await logVicx(me.id, me.email, 'withdrawal_requested', req, `Withdraw ₦${amount}`);
     return ok(res, { withdrawal: inserted[0], balance: w.walletBalance - amount });
   }
@@ -947,9 +1175,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`CRI Campus Thrift Hub running at http://localhost:${PORT}`);
-});
+async function startServer() {
+  try { await ensureConfiguredAdmin(); }
+  catch (e) { console.error('Admin seed skipped:', e.message); }
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`CRI Campus Thrift Hub running at http://localhost:${PORT}`);
+  });
+}
+startServer();
 
 process.on('SIGTERM', () => process.exit(0));
 process.on('SIGINT', () => process.exit(0));
