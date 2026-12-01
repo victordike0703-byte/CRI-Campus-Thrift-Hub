@@ -15,6 +15,9 @@ const crypto = require('crypto');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SUPABASE_ORIGIN = (() => {
+  try { return new URL(SUPABASE_URL).origin; } catch (e) { return ''; }
+})();
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY || '';
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !SUPABASE_ANON_KEY) {
@@ -216,7 +219,8 @@ function securityHeaders(req, res) {
   res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(), payment=()');
   res.setHeader('Content-Security-Policy', [
     "default-src 'self'",
-    "img-src 'self' data: blob:",
+    `img-src 'self' data: blob: ${SUPABASE_ORIGIN}`,
+    `media-src 'self' data: blob: ${SUPABASE_ORIGIN}`,
     "style-src 'self' 'unsafe-inline'",
     "script-src 'self'",
     "connect-src 'self'",
@@ -1110,8 +1114,26 @@ async function handleApi(req, res, pathname, query) {
   if (pathname === '/api/wallet' && method === 'GET') {
     if (!me) return fail(res, 401, 'Please sign in.');
     const w = await walletOf(me.id);
-    const ledger = await dbFind(TABLES.walletLedger, `profileId=eq.${me.id}&order=created_at.desc&limit=30`);
-    return ok(res, { balance: w.walletBalance, ledger });
+    const [ledger, withdrawals, heldRows] = await Promise.all([
+      dbFind(TABLES.walletLedger, `profileId=eq.${me.id}&order=created_at.desc&limit=30`),
+      dbFind(TABLES.withdrawals, `profileId=eq.${me.id}&order=requested_at.desc&limit=30`),
+      dbFind(TABLES.bookings, `sellerId=eq.${me.id}&status=in.(paid,delivered,overdue,refund_requested)`)
+    ]);
+    const escrowHeldBookings = await Promise.all(heldRows.map(async b => {
+      const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
+      const sellerCommission = Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05));
+      return {
+        id: b.id,
+        title: item ? item.title : 'Removed item',
+        price: Number(b.price || 0),
+        sellerReceives: Number(b.price || 0) - sellerCommission,
+        status: b.status,
+        paidAt: b.paidAt,
+        deliveryDetails: b.deliveryDetails || null
+      };
+    }));
+    const escrowIncoming = escrowHeldBookings.reduce((sum, b) => sum + b.sellerReceives, 0);
+    return ok(res, { balance: w.walletBalance, ledger, withdrawals, escrowIncoming, escrowHeldBookings });
   }
 
   if (pathname === '/api/wallet/withdraw' && method === 'POST') {

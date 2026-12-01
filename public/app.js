@@ -1558,6 +1558,12 @@ async function viewMessages(r) {
 /* ---------------- view: wallet ---------------- */
 async function viewWallet() {
   const d = await api('/api/wallet');
+  // Keep the wallet screen safe if an older server response is cached.
+  d.balance = Number(d.balance || 0);
+  d.ledger = Array.isArray(d.ledger) ? d.ledger : [];
+  d.withdrawals = Array.isArray(d.withdrawals) ? d.withdrawals : [];
+  d.escrowHeldBookings = Array.isArray(d.escrowHeldBookings) ? d.escrowHeldBookings : [];
+  d.escrowIncoming = Number(d.escrowIncoming || 0);
   const LED = {
     escrow_release: ['🔒 Escrow released', 'ok'], escrow_refund: ['↩ Escrow refunded', 'ok'],
     withdrawal_requested: ['🏧 Withdrawal requested', 'muted'], withdrawal_denied: ['↩ Withdrawal denied — returned', 'muted']
@@ -1604,7 +1610,7 @@ async function viewWallet() {
     <table class="admin-table">
       <thead><tr><th>When</th><th>Entry</th><th>Amount</th></tr></thead>
       <tbody>${d.ledger.map(l => `<tr>
-        <td>${timeAgo(l.at)}</td>
+        <td>${timeAgo(l.createdAt || l.at)}</td>
         <td>${(LED[l.type] || [esc(l.type)])[0]}${l.note ? `<br><small style="color:var(--muted)">${esc(l.note)}</small>` : ''}</td>
         <td style="color:${l.amount >= 0 ? '#2f7a45' : '#a84436'};font-weight:800">${l.amount >= 0 ? '+' : ''}${naira(l.amount)}</td>
       </tr>`).join('')}</tbody>
