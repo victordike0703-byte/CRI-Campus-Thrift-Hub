@@ -1,136 +1,116 @@
-# GO-LIVE GUIDE — step by step, no technical knowledge needed
+# CRI Campus Thrift Hub — nationwide v2 go-live guide
 
-**Goal:** your marketplace running 24/7 at its own web address, with escrow working.
+This workspace contains the additive redesign of **CRI Campus Thrift Hub**, operated by **Classic Resource Innovation Ltd**. It preserves the existing Supabase data, custom authentication, Paystack/escrow flow, wallet, messaging, admin controls, uploaded media, fraud controls and VICX records.
 
-**Time:** about 45–60 minutes (plus domain waiting time).
-**What you need:** an email address, a bank card for hosting (you can start free — see Step 2).
+## Before deployment: apply the database migration
 
-There is also a file in this workspace called **`thrift-hub-deploy.zip`** — that is
-your website, packed and ready. Download it first (click it in the file list, then
-Download). You will upload it in Step 1.
+1. Open the existing Supabase project’s SQL Editor.
+2. Review and run `SUPABASE_MIGRATION_V2.sql` once.
+3. Confirm the statement completes without errors before deploying `server.js`.
+4. The migration is additive for the nationwide directory, location fields, Free Corner, I Need It, saves, notifications, rewards, ambassadors and completed-transaction reviews. It does not create fake users, reviews, transactions or statistics.
+5. Existing booking commission fields are preserved. If a legacy booking is missing a split, the migration keeps the historical 5% seller-side fallback rather than silently repricing that transaction. New transactions use the buyer's first-three-purchases policy and an exact 2.5% seller commission.
 
----
+The server uses the Supabase service-role key only on the server. New tables have RLS enabled without permissive anonymous policies; the application accesses them through the existing server-side REST layer.
 
-## STEP 1 — Put the code on GitHub (≈ 10 min)
+### Notification migration
 
-GitHub is a free code-storage website. Your site's code needs to live there so
-Render (Step 2) can pick it up.
+Run `SUPABASE_NOTIFICATIONS_MIGRATION.sql` in the same Supabase project as `SUPABASE_URL` if the full nationwide migration has not yet been applied. It creates the in-app notification centre and the per-user preference column without touching listings, bookings or wallet balances. The full `SUPABASE_MIGRATION_V2.sql` includes the same notification changes and remains the preferred complete migration.
 
-1. **Download `thrift-hub-deploy.zip`** from this workspace and **unzip it** on
-   your computer. You get a folder called `cri-campus-thrift-hub`.
-2. Go to **github.com** → **Sign up** (free) if you don't have an account.
-3. Click the **+** icon (top-right) → **New repository**.
-4. Repository name: `cri-campus-thrift-hub`. Choose **Private**. Click **Create repository**.
-5. On the next page, click the link **"uploading an existing file"**.
-6. **Drag everything inside the unzipped folder** into the upload area
-   (you can drag the folders `public` and `uploads` too — GitHub keeps structure).
-7. Click **Commit changes** and wait for the upload to finish.
+## Support and complaints
 
----
+The live footer, Terms & Conditions, Privacy policy and `/api/settings` expose the same support contacts:
 
-## STEP 2 — Put the site online with Render (≈ 15 min)
+- **07040755204** — WhatsApp and calls: [call](tel:07040755204) or [open WhatsApp](https://wa.me/2347040755204)
+- **classicresourceinnovationltd@gmail.com** — [email support](mailto:classicresourceinnovationltd@gmail.com)
 
-Render is the hosting company — their computers run your website 24/7.
-(The CRI RentWell site you liked also runs on Render.)
+## New policy and product behavior
 
-1. Go to **render.com** → **Get Started** → sign up.
-   Easiest: click **Sign in with GitHub** and allow it.
-2. On the Dashboard click **New +** (top right) → **Web Service**.
-3. Choose **"Build and deploy from a Git repository"** → **Connect** your GitHub
-   account → pick **cri-market** → **Connect**.
-4. Fill the form exactly like this:
+- Registration, browsing, listing and Free Corner are free.
+- The first **three qualifying purchases per buyer are 0% commission**. Purchase four onward carries a **1% buyer commission**.
+- Seller commission is fixed at **2.5%** for new marketplace sales; the admin screen confirms the policy rather than changing the rate.
+- The server counts durable buyer booking records and snapshots buyer/seller fee amounts on every booking.
+- Paystack remains optional until `PAYSTACK_SECRET_KEY` is configured on Render. The UI does not claim that live credentials are connected when they are not.
+- Escrow is unchanged: seller funds remain held until the buyer confirms receipt. Non-delivery refunds require administrator authorization.
+- Delivery and meetup forms accept broad public-campus landmarks only; precise residential addresses must not be entered or exposed.
+- VICX disclosure, device/IP/phone activity tracking, admin-only investigations, blacklist/fraud workflow and retention after account deletion remain in place.
 
-   | Field | What to type |
-   |---|---|
-   | Name | `cri-campus-thrift-hub` (your free address becomes `cri-campus-thrift-hub.onrender.com`) |
-   | Region | **Frankfurt (EU)** — closest to Nigeria |
-   | Branch | `master` |
-   | Build Command | `npm install` |
-   | Start Command | `node server.js` |
-   | Instance Type | **Starter ($7/month)** ⚠ see note below |
+## Nationwide v2 features
 
-   > **Important — why Starter and not Free:** the Free plan **wipes your data
-   > every time the site restarts** (accounts, items, everything). Free is fine
-   > if you just want to *see* it online today; **Starter keeps data forever**.
-   > You can start Free and upgrade later with one click — but don't collect
-   > real users on Free.
+- Nigerian state, institution and campus directory with COOU and Anambra launch emphasis without restricting other states.
+- State/institution/campus registration and marketplace filters.
+- Free Corner interest → recipient selection → collection workflow with no commission.
+- I Need It requests with budget, broad location, expiry, responses, statuses and notifications.
+- CRI Campus Rewards with referral codes, points ledger, configurable catalogue, redemption requests, sharing and server-side audit records.
+- Campus ambassador applications, institution/campus assignment, status, target and referral tracking.
+- Campus Deals and Hostel Clearance Sales listing types.
+- Saved items, notifications, safer seller contact handling and completed-transaction reviews.
+- PWA manifest, PNG/SVG icons, standalone metadata, service worker, offline shell, browser install CTA and Android/iPhone instructions. It is an installable website, not an App Store or Play Store publication.
 
-5. Still on that page, open **Advanced** and add these four **Environment Variables**:
+## Render environment variables
 
-   | Key | Value |
-   |---|---|
-   | `DATA_DIR` | `/opt/data` |
-   | `NODE_ENV` | `production` |
-   | `ADMIN_EMAIL` | your real email (e.g. `victoretikudike01@gmail.com`) |
-   | `ADMIN_PASSWORD` | a strong NEW password — **never** `admin1234` |
+Verify these names on the existing Render service before deploy:
 
-6. Still in Advanced → **Add Disk**:
-   - Name: `cri-data` · Mount path: `/opt/data` · Size: `1 GB`
-   (This is the safe that keeps your users, items and wallets — about $1/month.)
-7. Click **Create Web Service**. Wait 3–5 minutes while it builds.
-8. When it says **Live** — open the URL at the top (`https://cri-campus-thrift-hub.onrender.com`).
-   **Your market is on the internet.** 🎉
-9. Sign in with your `ADMIN_EMAIL` + `ADMIN_PASSWORD` and confirm you're in.
+- `SUPABASE_URL`
+- `SUPABASE_ANON_KEY`
+- `SUPABASE_SERVICE_ROLE_KEY`
+- `ADMIN_EMAIL`
+- `ADMIN_PASSWORD`
+- `NODE_ENV=production`
 
----
+Optional payment variable:
 
-## STEP 3 — Your own address, e.g. `www.crimarket.com.ng` (optional, ≈ 15 min)
+- `PAYSTACK_SECRET_KEY` — server-side Paystack secret only. Never place it in `public`, HTML, JavaScript, a workspace archive, GitHub, chat, or `.env` committed to source control.
 
-1. Buy a domain from **Whogohost.com** or **Qservers.net** (they charge in ₦).
-   A `.com.ng` is cheaper than a `.com` (≈ ₦3,000–8,000/year vs ≈ ₦13,000+/year).
-2. In Render: your service → **Settings** → **Custom Domains** → **Add** →
-   type your domain.
-3. Render shows you one or two **DNS records** (like `cname.cri-campus-thrift-hub.com`).
-4. Go to wherever you bought the domain → **DNS settings** → add exactly those
-   records.
-5. Wait (15 minutes to a few hours). Render installs **HTTPS (the padlock 🔒)
-   automatically** — you do nothing.
+The user previously confirmed Test Mode after Render configuration. A new live-payment test still requires the live key to be configured directly in Render; no live key is assumed here.
 
----
+## Deployment sequence
 
-## STEP 4 — First-day checklist (≈ 10 min)
+1. Keep the current project and real Supabase project; do not replace it with mock data.
+2. Apply the SQL migration and verify the new `pricing` setting is `buyerRate: 1`, `sellerRate: 2.5`, `buyerFreePurchases: 3`.
+3. Upload the changed `server.js`, the entire `public` folder, `package.json`, `SUPABASE_MIGRATION_V2.sql` and this guide to the existing repository. Do not upload `.env` or `upgrade-backup-*`.
+4. Deploy to the existing Render target `cri-campus-thrift-hub-1.onrender.com`.
+5. Check logs for `Missing Supabase env vars`, storage errors, or migration errors. Do not continue if the database migration has not completed.
+6. Hard-refresh once so the `app.js`, stylesheet and service-worker versions update.
 
-Do these on your live site before telling anyone:
+## Acceptance checks after deployment
 
-- [ ] Admin sign-in works; there is **no red security banner** (that only appears
-      if the default password is still in use)
-- [ ] **Admin → Settings**: set your commission rate (currently 10%)
-- [ ] Create a throwaway student account → list a test item → book it → pay →
-      deliver → confirm → check the wallet + commission moved correctly
-- [ ] Delete the test item and test account when done
-- [ ] Open the site on your **phone** — the 3D crystals work there too
+1. Home page shows only live counts and real latest listings; empty live tables remain empty. The Market page is browseable without an account; sign-in remains required for posting, booking, messaging and offers.
+2. Join allows state/institution/campus and optional referral code, shows v2.0 T&C/VICX consent, and preserves normal sign-in.
+3. Marketplace filters work for state, institution, campus, Campus Deals, Hostel Clearance Sales and Free Corner.
+4. A sale listing shows the buyer tiers — ₦0 fee for the first three purchases, then 1% — and a fixed 2.5% seller fee; a Free Corner listing has no price or commission.
+5. Booking totals equal the item price for a buyer within the first three purchases and price plus 1% afterward. Paystack, if configured, verifies the exact server-side amount before the booking becomes paid/escrow.
+6. A seller cannot withdraw held funds before buyer confirmation. An overdue refund still requires administrator authorization.
+7. Free Corner interest, recipient selection and collected status work without a sale booking.
+8. I Need It posts, expires, accepts seller responses and creates notifications.
+9. Rewards sharing, referral ledger and redemption request are visible; do not invent points or successful events.
+10. The ambassador form records an application and the admin can activate/suspend/set a target.
+11. Install from Chrome/Android browser menu or Safari’s Share → Add to Home Screen. Confirm the same account/data is used; do not describe this as store publication.
+12. Test VICX transparency from Account, admin-only VICX access, fraud reporting, blacklist logic and deletion-retention behavior before inviting users.
+13. Confirm static files return ETags and long-lived cache headers only for versioned assets; `/api/*` responses must return `Cache-Control: no-store`.
+14. Run a representative concurrent read test against `/api/settings`, `/api/stats` and a public listing route. Watch Supabase latency, 429 responses, memory and error logs; do not call the site production-ready based on a single successful request.
+15. Confirm rate limits still reject bursts with HTTP 429 and `Retry-After`, while ordinary browsing remains below the limit. Never cache sessions, payment verification, wallet, fraud or other personalized responses.
 
----
+## Responsiveness and traffic handling
 
-## STEP 5 — Real escrow money with Paystack (when ready)
+The server uses a short bounded pricing/directory cache, coalesces concurrent cache misses, parallelizes independent database reads, returns lean listing responses with one cover image, keeps API responses private, and serves static assets from a bounded in-memory cache with ETags and Brotli/gzip negotiation. These are safeguards, not a capacity guarantee: measure the deployed Supabase/Render combination with realistic traffic before increasing limits.
 
-The site is live, but payments are still "I've paid" declarations. To make real
-money move inside the site:
+## Paystack reminder
 
-1. Gather: **CAC certificate + RC number**, **your BVN + valid ID**,
-   **company bank account** (Classic Resource Innovation Ltd), TIN if you have one.
-2. Sign up at **paystack.com** as a business and complete their verification.
-3. **Come back and tell me you have your Paystack keys** — I will wire real
-   payments into the escrow system that's already built:
-   buyer pays on-site → money held at Paystack → buyer confirms →
-   payout to the seller's bank account → your commission stays.
-4. Cost: about **1.5% + ₦100 per transaction**. No setup or monthly fee.
+Paystack account approval is not the same as a server secret being configured. When `PAYSTACK_SECRET_KEY` is absent, the server returns a clear configuration message and does not expose a fake checkout. When it is present, the booking flow initializes and verifies the exact NGN total server-side. Automatic Paystack Transfers/split payouts are not claimed; seller wallet withdrawals remain administrator processed.
 
----
+## Social poster and invite acceptance checks
 
-## What it costs (summary)
+1. Publish one normal sale listing and one Free Corner listing with a first photo. Confirm the social-poster studio opens after publication and can also be opened from the owner item page and **My listings**.
+2. Switch between **Square post** and **Story format**. Confirm the Canvas preview contains the first photo, title, price or `FREE`, condition, broad campus/institution/state context, CRI branding and a direct item link.
+3. Confirm the poster has no seller phone number, email, collection-location text, residential address or precise GPS coordinates. Confirm the safety copy says payment/escrow handling applies where enabled, receipt confirmation controls seller payout, meetups should be public, conversations should stay on-platform, and VICX helps investigate relevant signals without guaranteeing recovery.
+4. Test **Download poster**, **Share poster**, **Share on WhatsApp** and **Copy listing link** on a desktop browser and a mobile browser. On browsers without image-file sharing, verify the fallback shares/copies the listing link and the downloaded file remains available.
+5. Click **Invite someone to join** from the header and Account page. Verify the existing referral code is used and test native share where available plus WhatsApp, Telegram, Facebook and copy-link fallbacks. Confirm Campus Rewards still has its original referral controls and ledger.
+6. Verify poster/invite actions do not change item prices, stored fee splits, escrow state, authentication, VICX endpoints or PWA API caching. After deployment, hard-refresh once and confirm service-worker `cri-shell-v12` serves `app.js?v=32` and `nationwide-v2.css?v=4`.
 
-| Item | Cost | Required? |
-|---|---|---|
-| GitHub | Free | Yes |
-| Render Starter hosting | ~$7/month (≈ ₦11,000) | For real use (Free = demo only) |
-| Render disk 1 GB | ~$1/month | For real use |
-| Domain `.com.ng` | ≈ ₦3,000–8,000/year | Optional (can use the free `.onrender.com` address) |
-| Paystack | Free to set up; ~1.5% + ₦100 per sale | For real payments |
+## Notification acceptance checks
 
----
-
-## If you get stuck
-
-Tell me the **step number** and what you see on your screen (a screenshot is
-perfect) — I'll guide you through it or fix what's wrong.
+1. The bell notification centre shows new messages, bookings, payment-in-escrow updates, delivery/refund changes, offers, Free Corner activity, request responses, reviews, rewards and withdrawal updates.
+2. A newly published listing creates a nearby-item alert only for users who share its campus, institution or state and have nearby alerts enabled. It never broadcasts every listing to every user.
+3. Repeated messages in one conversation are grouped for 10 minutes; nearby listings are grouped for 30 minutes; browser summaries are optional and limited to one reminder every five minutes.
+4. Account → Notification preferences lets a user mute categories, set quiet browser hours and opt into browser summaries. In-app notices remain available in the bell centre.
+5. Clicking a notification opens the relevant item, booking, messages or request when that destination exists. Marking one item read does not mark the entire centre read.

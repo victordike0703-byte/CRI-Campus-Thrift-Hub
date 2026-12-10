@@ -13,7 +13,8 @@ const naira = n => '₦' + Number(n || 0).toLocaleString('en-NG');
 const initials = name => String(name || '?').split(/\s+/).slice(0, 2).map(w => w[0] || '').join('').toUpperCase();
 
 function timeAgo(ts) {
-  const d = Date.now() - ts;
+  const stamp = typeof ts === 'number' ? ts : new Date(ts).getTime();
+  const d = Date.now() - stamp;
   if (d < 60e3) return 'just now';
   if (d < 3600e3) return Math.floor(d / 60e3) + 'm ago';
   if (d < 86400e3) return Math.floor(d / 3600e3) + 'h ago';
@@ -29,6 +30,7 @@ function fmtRemaining(ms) {
   const m = Math.floor((ms % 3600000) / 60000);
   return h >= 1 ? h + 'h ' + m + 'm' : m + 'm';
 }
+function remainingUntil(ts) { const n = typeof ts === 'number' ? ts : new Date(ts).getTime(); return Math.max(0, n - Date.now()); }
 
 /* Official CRI "SOLD" seal — an ink-stamp placed across the item photo */
 let sealN = 0;
@@ -57,20 +59,36 @@ function vicxDevice() {
     return d;
   } catch (e) { return 'dev_unknown'; }
 }
+function clientSessionToken() {
+  try { return sessionStorage.getItem('cri-session') || ''; } catch (e) { return ''; }
+}
+function setClientSessionToken(token) {
+  try { if (token) sessionStorage.setItem('cri-session', token); else sessionStorage.removeItem('cri-session'); } catch (e) {}
+}
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    method: opts.method || 'GET',
-    headers: {
-      'X-VICX-Device': vicxDevice(),
-      ...(opts.body ? { 'Content-Type': 'application/json' } : {})
-    },
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-    credentials: 'same-origin'
-  });
+  let res;
+  try {
+    const sessionToken = clientSessionToken();
+    res = await fetch(path, {
+      method: opts.method || 'GET',
+      headers: {
+        'X-VICX-Device': vicxDevice(),
+        ...(sessionToken ? { 'X-CRI-Session': sessionToken } : {}),
+        ...(opts.body ? { 'Content-Type': 'application/json' } : {})
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      credentials: 'include'
+    });
+  } catch (cause) {
+    const err = new Error('Connection failed. Open the Arena Live Preview for CRI Campus Thrift Hub, not a downloaded file or localhost, then try again.');
+    err.cause = cause;
+    throw err;
+  }
   let data = {};
   try { data = await res.json(); } catch (e) {}
   if (!res.ok) {
+    if (res.status === 401) setClientSessionToken('');
     const err = new Error(data.error || 'Something went wrong. Check your connection and try again.');
     err.status = res.status;
     throw err;
@@ -92,11 +110,68 @@ function toast(msg, isError) {
 /* ---------------- state ---------------- */
 let me = null;
 let isAdmin = false;
-let settings = { commissionRate: 5, categories: [], conditions: [], paystackEnabled: false };
-let marketFilters = { search: '', category: 'All', condition: 'All', sort: 'newest' };
+let settings = { commissionRate: 2.5, buyerCommissionRate: 0, buyerRateAfterFree: 1, buyerFreePurchases: 3, buyerPurchasesMade: null, buyerPurchasesRemaining: 3, sellerCommissionRate: 2.5, categories: [], conditions: [], paystackEnabled: false, listingTypes: ['sale', 'free'] };
+let directory = { country: 'Nigeria', states: [], institutions: [] };
+let deferredInstallPrompt = null;
+let marketFilters = { search: '', category: 'All', condition: 'All', listingType: 'All', state: 'All', institution: 'All', campus: 'All', sort: 'newest' };
 let chatPoll = null;
 let itemTimer = null;
-let hero3dStop = null;
+let notificationPoll = null;
+let lastNotificationUnread = null;
+let lastBrowserNotificationAt = 0;
+const DEFAULT_CLIENT_NOTIFICATION_PREFERENCES = {
+  messages: true, transactions: true, offers: true, newItems: true,
+  freeCorner: true, needs: true, rewards: true, browser: false,
+  quietStart: '22:00', quietEnd: '07:00'
+};
+function clientNotificationPreferences() {
+  let local = {};
+  try { local = JSON.parse(localStorage.getItem('cri-notification-preferences') || '{}'); } catch (e) {}
+  return { ...DEFAULT_CLIENT_NOTIFICATION_PREFERENCES, ...(me?.notificationPreferences || {}), ...local };
+}
+function quietNotificationHours(prefs) {
+  const toMinutes = value => { const [h, m] = String(value || '').split(':').map(Number); return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : 0; };
+  const now = new Date(); const current = now.getHours() * 60 + now.getMinutes();
+  const start = toMinutes(prefs.quietStart); const end = toMinutes(prefs.quietEnd);
+  return start < end ? current >= start && current < end : current >= start || current < end;
+}
+
+function sellerRate() {
+  return Number(settings.sellerCommissionRate ?? settings.commissionRate ?? 2.5);
+}
+function buyerAfterRate() {
+  return Number(settings.buyerRateAfterFree ?? 1);
+}
+function buyerFreeCount() {
+  return Math.max(0, Number(settings.buyerFreePurchases ?? 3));
+}
+function buyerPolicyCopy() {
+  const free = buyerFreeCount();
+  const after = buyerAfterRate();
+  const remaining = settings.buyerPurchasesRemaining == null ? null : Number(settings.buyerPurchasesRemaining);
+  if (me && Number.isFinite(remaining)) {
+    return remaining > 0
+      ? `${remaining} buyer-fee-free purchase${remaining === 1 ? '' : 's'} remaining; then ${after}% buyer commission.`
+      : `${after}% buyer commission applies to your next purchase.`;
+  }
+  return `First ${free} purchases have 0% buyer commission; subsequent purchases carry ${after}%.`;
+}
+function supportHtml() {
+  return `<div class="support-card" aria-label="Support and complaints">
+    <strong>Support &amp; complaints</strong>
+    <p>WhatsApp and calls: <a href="tel:07040755204">07040755204</a> · <a href="https://wa.me/2347040755204" target="_blank" rel="noopener">Open WhatsApp</a><br>
+    Email: <a href="mailto:classicresourceinnovationltd@gmail.com">classicresourceinnovationltd@gmail.com</a></p>
+  </div>`;
+}
+function itemBuyerFeeLabel(it) {
+  if (it.listingType === 'free' || it.isFree) return 'No commission';
+  if (it.buyerPolicyKnown) {
+    const rate = Number(it.buyerCommissionRate ?? 0);
+    const remaining = Number(it.buyerPurchasesRemaining ?? 0);
+    return rate === 0 ? `Buyer fee ₦0 · ${remaining} free left` : `Buyer fee ${rate}%`;
+  }
+  return `First ${buyerFreeCount()} buyer purchases free`;
+}
 
 /* ---------------- theme ---------------- */
 function applyTheme(t) {
@@ -108,13 +183,17 @@ applyTheme((() => { try { return localStorage.getItem('cri-theme') || 'light'; }
 /* ---------------- router ---------------- */
 const routes = {
   '': { view: viewHome, public: true },
-  'market': { view: viewMarket },
+  'market': { view: viewMarket, public: true },
   'item': { view: viewItem },
   'sell': { view: viewSell },
   'my-listings': { view: viewMyListings },
   'messages': { view: viewMessages },
   'bookings': { view: viewBookings },
   'wallet': { view: viewWallet },
+  'free': { view: viewFreeCorner, public: true },
+  'need': { view: viewNeedIt, public: true },
+  'rewards': { view: viewRewards },
+  'ambassador': { view: viewAmbassador },
   'account': { view: viewAccount },
   'admin': { view: viewAdmin, admin: true },
   'vicx': { view: viewVicx, admin: true },
@@ -133,7 +212,6 @@ function parseHash() {
 async function route() {
   if (chatPoll) { clearInterval(chatPoll); chatPoll = null; }
   if (itemTimer) { clearInterval(itemTimer); itemTimer = null; }
-  if (hero3dStop) { try { hero3dStop(); } catch (e) {} hero3dStop = null; }
   const r = parseHash();
   const def = routes[r.name] || routes[''];
   window.scrollTo(0, 0);
@@ -190,11 +268,17 @@ function itemCardHtml(it) {
     : `<span class="no-photo">📦</span>`;
   const sold = it.status === 'sold';
   const booked = it.status === 'booked';
+  const free = it.listingType === 'free' || it.isFree;
+  const specialLabel = it.listingType === 'deal' ? '🔥 CAMPUS DEAL' : it.listingType === 'clearance' ? '📦 HOSTEL CLEARANCE' : '';
   const badge = sold
     ? `<span class="availability-badge sold">SOLD</span>`
     : booked
-      ? `<span class="availability-badge booked">🔒 Booked${it.bookedExpiresAt ? ' · ' + esc(fmtRemaining(it.bookedExpiresAt - Date.now())) : ''}</span>`
-      : `<span class="availability-badge">${esc(it.condition)}</span>`;
+      ? `<span class="availability-badge booked">🔒 Booked${it.bookedExpiresAt ? ' · ' + esc(fmtRemaining(remainingUntil(it.bookedExpiresAt))) : ''}</span>`
+      : free
+        ? `<span class="availability-badge" style="background:#e8f6ed;color:#217348">🎁 FREE CORNER</span>`
+        : specialLabel
+          ? `<span class="availability-badge" style="background:#fff5dc;color:#8a5b11">${specialLabel}</span>`
+          : `<span class="availability-badge">${esc(it.condition)}</span>`;
   return `<button class="item-card" data-item="${esc(it.id)}" aria-label="${esc(it.title)}">
     <span class="item-photo">
       ${photo}${sold ? sealHtml() : ''}${badge}
@@ -202,12 +286,14 @@ function itemCardHtml(it) {
     <span class="item-card-body">
       <h3>${esc(it.title)}</h3>
       <span class="price-row">
-        <span class="price-tag">${naira(it.price)}</span>
-        <span class="commission-note">+ ${naira(it.commission)} fee</span>
+        <span class="price-tag">${free ? 'FREE' : naira(it.price)}</span>
+        ${it.originalPrice && Number(it.originalPrice) > Number(it.price) ? `<span class="item-old-price">${naira(it.originalPrice)}</span>` : ''}
+        <span class="commission-note">${itemBuyerFeeLabel(it)}</span>
       </span>
       <span class="item-meta">
         <span class="meta-chip">${esc(it.category)}</span>
         <span class="meta-chip">${esc(it.condition)}</span>
+        ${it.state ? `<span class="meta-chip">📍 ${esc(it.state)}</span>` : ''}
       </span>
       <span class="item-card-foot">
         ${avatarHtml(it.seller, 'mini-avatar')}
@@ -239,6 +325,8 @@ function renderNav() {
   if (me) {
     navEl.innerHTML = `
       <button class="nav-link" data-nav="market">Market</button>
+      <button class="nav-link" data-nav="free">Free Corner</button>
+      <button class="nav-link" data-nav="need">I Need It</button>
       <button class="nav-link" data-nav="messages">Messages <span class="nav-dot" id="unreadDot" style="display:none">0</span></button>
       <button class="nav-link" data-nav="bookings">Bookings</button>
       <button class="nav-link" data-nav="wallet">Wallet</button>
@@ -246,15 +334,20 @@ function renderNav() {
       ${isAdmin ? '<button class="nav-link" data-nav="admin">Admin</button><button class="nav-link" data-nav="vicx">🛡️ VICX</button>' : ''}`;
     actEl.innerHTML = `
       <button class="theme-toggle" id="themeToggle" title="Toggle light / dark theme" aria-label="Toggle theme">${document.documentElement.getAttribute('data-theme') === 'dark' ? '☀️' : '🌙'}</button>
+      <button class="theme-toggle notification-button" id="notificationBtn" title="Notifications" aria-label="Notifications">🔔<span id="notificationDot" class="nav-dot" style="display:none">0</span></button>
+      <button class="button button-quiet install-app" id="installAppBtn" style="${deferredInstallPrompt ? '' : 'display:none'}">Install</button>
+      <button class="button button-accent invite-nav" id="inviteNavBtn">Invite someone to join</button>
       <button class="button button-primary" data-nav="sell">＋ Sell an item</button>
       <button class="avatar-chip" data-nav="account" aria-label="My account" title="${esc(me.name)}">${me.avatar ? `<img src="${esc(me.avatar)}" alt="">` : esc(initials(me.name))}</button>`;
     refreshUnread();
   } else {
     navEl.innerHTML = `
       <button class="nav-link" data-nav="home">Home</button>
+      <button class="nav-link" data-nav="market">Market</button>
       <button class="nav-link" data-nav="privacy">Privacy</button>`;
     actEl.innerHTML = `
       <button class="theme-toggle" id="themeToggle" title="Toggle light / dark theme" aria-label="Toggle theme">${document.documentElement.getAttribute('data-theme') === 'dark' ? '☀️' : '🌙'}</button>
+      <button class="button button-quiet install-app" id="installAppBtn" style="${deferredInstallPrompt ? '' : 'display:none'}">Install</button>
       <button class="button button-quiet" id="navSignin">Sign in</button>
       <button class="button button-primary" id="navJoin">Join</button>`;
     $('#navSignin').onclick = () => openAuth('signin');
@@ -272,6 +365,7 @@ function renderNav() {
   } else {
     bn.innerHTML = `
       <button data-nav="home" class="active"><span class="bn-icon">🏠</span>Home</button>
+      <button data-nav="market"><span class="bn-icon">🛍️</span>Market</button>
       <button id="bnSignin"><span class="bn-icon">🔐</span>Sign in</button>`;
     $('#bnSignin').onclick = () => openAuth('signin');
   }
@@ -280,6 +374,99 @@ function renderNav() {
     applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
     renderNav();
   };
+  const install = $('#installAppBtn');
+  if (install) install.onclick = installApp;
+  const inviteNav = $('#inviteNavBtn');
+  if (inviteNav) inviteNav.onclick = shareInvite;
+  const notificationBtn = $('#notificationBtn');
+  if (notificationBtn) notificationBtn.onclick = showNotifications;
+  if (me) {
+    refreshNotifications();
+    startNotificationPolling();
+  } else {
+    stopNotificationPolling();
+  }
+}
+
+function stopNotificationPolling() {
+  if (notificationPoll) { clearInterval(notificationPoll); notificationPoll = null; }
+  lastNotificationUnread = null;
+}
+function startNotificationPolling() {
+  if (!me || notificationPoll) return;
+  notificationPoll = setInterval(() => { if (!document.hidden && me) refreshNotifications(); }, 45000);
+}
+function maybeAnnounceBrowserNotification(unread) {
+  const prefs = clientNotificationPreferences();
+  if (!prefs.browser || quietNotificationHours(prefs) || !('Notification' in window) || Notification.permission !== 'granted') return;
+  if (Date.now() - lastBrowserNotificationAt < 5 * 60 * 1000) return;
+  lastBrowserNotificationAt = Date.now();
+  try {
+    new Notification('CRI Campus Thrift Hub', {
+      body: `${unread} unread update${unread === 1 ? '' : 's'} waiting for you.`,
+      tag: 'cri-unread-summary'
+    });
+  } catch (e) {}
+}
+async function refreshNotifications() {
+  try {
+    const d = await api('/api/notifications');
+    const unread = Number(d.unread || 0);
+    const dot = $('#notificationDot');
+    if (dot) { dot.style.display = unread ? '' : 'none'; dot.textContent = unread > 9 ? '9+' : unread; }
+    if (d.preferences && me) me.notificationPreferences = d.preferences;
+    if (lastNotificationUnread !== null && unread > lastNotificationUnread) maybeAnnounceBrowserNotification(unread);
+    lastNotificationUnread = unread;
+  } catch (e) {}
+}
+function notificationDestination(notification) {
+  const data = notification && notification.data ? notification.data : {};
+  if (data.itemId || data.item?.id) return ['item', data.itemId || data.item.id];
+  if (data.bookingId) return ['bookings', null];
+  if (data.requestId || data.responseId) return ['need', null];
+  if (data.messageId || data.fromId) return ['messages', null];
+  if (data.offerId) return ['bookings', null];
+  return null;
+}
+async function showNotifications() {
+  try {
+    const d = await api('/api/notifications');
+    const root = $('#modalRoot');
+    root.innerHTML = `<div class="modal-backdrop"><div class="modal notification-modal" role="dialog" aria-modal="true" aria-labelledby="notificationTitle"><button class="modal-close" id="ntClose" aria-label="Close">×</button><span class="eyebrow"><i></i>Notifications</span><h2 id="notificationTitle">Updates for you</h2><p class="modal-intro">Important activity stays here. Nearby new listings are grouped so the market does not interrupt you.</p><div class="notification-list">${(d.notifications || []).map((n, i) => `<button type="button" class="notification-row ${n.read ? '' : 'unread'}" data-notification-index="${i}"><b>${esc(n.title)}</b><p>${esc(n.body)}</p><small>${timeAgo(n.createdAt)}${notificationDestination(n) ? ' · Open' : ''}</small></button>`).join('') || '<p style="color:var(--muted)">No notifications yet.</p>'}</div><button class="button button-quiet button-wide" id="ntRead">Mark all as read</button></div></div>`;
+    document.body.classList.add('modal-open');
+    const close = () => { root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+    $('#ntClose').onclick = close;
+    root.querySelector('.modal-backdrop').onclick = e => { if (e.target.classList.contains('modal-backdrop')) close(); };
+    const notifications = d.notifications || [];
+    $$('[data-notification-index]', root).forEach(row => row.onclick = async () => {
+      const n = notifications[Number(row.dataset.notificationIndex)];
+      if (n && !n.read) await api('/api/notifications/read', { method: 'PATCH', body: { id: n.id } }).catch(() => {});
+      const destination = notificationDestination(n);
+      close(); refreshNotifications();
+      if (destination) nav(destination[0], destination[1]);
+    });
+    $('#ntRead').onclick = async () => { await api('/api/notifications/read', { method: 'PATCH', body: {} }).catch(() => {}); close(); lastNotificationUnread = 0; refreshNotifications(); };
+  } catch (e) { toast(e.message, true); }
+}
+
+async function installApp() {
+  if (!deferredInstallPrompt) {
+    showInstallHelp();
+    return;
+  }
+  deferredInstallPrompt.prompt();
+  const choice = await deferredInstallPrompt.userChoice.catch(() => null);
+  if (choice && choice.outcome === 'accepted') toast('CRI Campus Thrift Hub installed on this device.');
+  deferredInstallPrompt = null;
+  renderNav();
+}
+function showInstallHelp() {
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const root = $('#modalRoot');
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><button class="modal-close" id="installClose" aria-label="Close">×</button><span class="eyebrow"><i></i>Install CRI Campus Thrift Hub</span><h2>Keep the market on your phone</h2><p class="modal-intro">This is an installable website, not a separate App Store or Play Store publication. It uses the same account and data as the website.</p><div class="notice-card"><strong>${ios ? 'iPhone / iPad' : 'Android / Chrome'}</strong><p>${ios ? 'Tap Share in Safari, then choose Add to Home Screen and confirm.' : 'Open your browser menu, choose Install app or Add to Home screen, then confirm.'}</p></div><button class="button button-primary button-wide" id="installCloseBtn">Got it</button></div></div>`;
+  document.body.classList.add('modal-open');
+  const close = () => { root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+  $('#installClose').onclick = close; $('#installCloseBtn').onclick = close;
 }
 
 async function refreshUnread() {
@@ -340,13 +527,20 @@ function openAuth(mode) {
       <button class="modal-close" id="authClose" aria-label="Close">×</button>
       <span class="eyebrow"><i></i>CRI Campus Thrift Hub</span>
       <h2>${isSignup ? 'Join the market' : 'Welcome back'}</h2>
-      <p class="modal-intro">${isSignup ? 'Create a free account to buy and sell fairly-used items with other students.' : 'Sign in to browse the market and manage your listings.'}</p>
+      <p class="modal-intro">${isSignup ? 'Create a free account to buy and sell fairly-used items with other students.' : 'Sign in to buy, sell and manage your listings.'}</p>
       <div class="auth-error hidden" id="authError"></div>
       <form id="authForm" novalidate>
         ${isSignup ? `
         <div class="form-field">
           <label for="aName">Full name</label>
           <input id="aName" name="name" type="text" placeholder="e.g. Chiamaka Eze" autocomplete="name" maxlength="60" required>
+        </div>
+        <div class="form-grid signup-location-grid">
+          <div class="form-field"><label for="aState">State</label><select id="aState"><option value="">Choose state</option>${stateOpts('', false)}</select></div>
+          <div class="form-field"><label for="aInstitution">Institution</label><select id="aInstitution"><option value="">Choose institution</option>${institutionOpts('', false)}</select></div>
+          <div class="form-field full-field" id="aInstitutionOtherWrap" style="display:none"><label for="aInstitutionOther">Institution name</label><input id="aInstitutionOther" maxlength="160" placeholder="Enter recognised tertiary institution"></div>
+          <div class="form-field"><label for="aCampus">Campus</label><select id="aCampus"><option value="">Choose campus</option></select></div>
+          <div class="form-field"><label for="aReferral">Referral code (optional)</label><input id="aReferral" maxlength="40" placeholder="e.g. AMB-COOU-123"></div>
         </div>` : ''}
         <div class="form-field">
           <label for="aEmail">Email address</label>
@@ -361,11 +555,11 @@ function openAuth(mode) {
         </div>
         ${isSignup ? `
         <div class="terms-box" tabindex="0" aria-label="Terms and conditions summary">
-          <h4>Terms &amp; Conditions — CRI Campus Thrift Hub (v1.3)</h4>
+          <h4>Terms &amp; Conditions — CRI Campus Thrift Hub (v2.0)</h4>
           <b>1. Accounts.</b> One account per person, with your real name and details you may prove are yours.<br>
           <b>2. Trading.</b> Only legal, fairly-used items you own, described honestly. No fakes, no scams.<br>
-          <b>3. Commission fees.</b> A <b>5% commission</b> is charged to <b>both buyer and seller</b> on every transaction. The buyer pays 5% on top of the item price, and the seller pays 5% deducted from their payout. Example: Item priced ₦10,000 → Buyer pays ₦10,500 (₦10,000 + ₦500 commission) → Seller receives ₦9,500 (₦10,000 − ₦500 commission). CRI receives ₦1,000 total commission.<br>
-          <b>4. Escrow payments.</b> Buyer payments are <b>held in escrow</b> — the seller can see the payment but <b>cannot withdraw it</b> until the buyer confirms receiving the item. On confirmation the seller receives the price minus 5% commission, and CRI receives the commission. Bookings hold items for 24 hours pending payment.<br>
+          <b>3. Commission fees.</b> The first <b>three qualifying purchases</b> have <b>0% buyer commission</b>; from the fourth purchase onward the buyer commission is <b>1%</b>. Sellers are charged a fixed <b>2.5%</b> commission on paid marketplace sales and it is deducted from the seller payout. Example at 2.5%: a ₦10,000 item costs a first-three buyer ₦10,000 and the seller receives ₦9,750 after escrow release; a later buyer pays ₦10,100 and the seller still receives ₦9,750. The exact stored split is shown before booking.<br>
+          <b>4. Escrow payments.</b> Buyer payments are <b>held in escrow</b> — the seller can see the payment but <b>cannot withdraw it</b> until the buyer confirms receiving the item. On confirmation the seller receives the price minus the fixed 2.5% seller commission, and CRI receives that commission. Bookings hold items for 24 hours pending payment.<br>
           <b>5. VICX anti-fraud tracking.</b> The <b>VICX</b> system records your <b>phone number, IP address, devices (including a device fingerprint), sign-in and sign-out history (including failed attempts)</b>, key activity, and — if you choose to share it — your <b>GPS location</b>. Used <b>only</b> to investigate fraud or misconduct, visible only to administrators, and shared with <b>law enforcement</b> to recover funds where required.<br>
           <b>6. Non-delivery fraud.</b> Taking payment without delivering is fraud. Confirmed fraudsters are suspended, the buyer's escrow is refunded, and their <b>devices and IPs are blacklisted</b> — VICX alerts administrators if they ever return.<br>
           <b>7. Deleting your account does not erase VICX records.</b><br>
@@ -414,9 +608,10 @@ function openAuth(mode) {
     btn.disabled = true; btn.textContent = 'Please wait…';
     try {
       const body = isSignup
-        ? { name: $('#aName').value, email: $('#aEmail').value, password: $('#aPass').value, tnc: true }
+        ? { name: $('#aName').value, email: $('#aEmail').value, password: $('#aPass').value, tnc: true, state: $('#aState').value, institution: selectedInstitution('a'), campus: $('#aCampus').value, referralCode: $('#aReferral').value.trim() }
         : { email: $('#aEmail').value, password: $('#aPass').value };
       const d = await api('/api/auth/' + (isSignup ? 'signup' : 'signin'), { method: 'POST', body });
+      if (d.sessionToken) setClientSessionToken(d.sessionToken);
       me = d.user; isAdmin = d.user.role === 'admin';
       close();
       toast(isSignup ? 'Welcome to CRI Campus Thrift Hub, ' + me.name.split(' ')[0] + '! 🎉' : 'Signed in. Happy shopping!');
@@ -428,7 +623,341 @@ function openAuth(mode) {
       btn.disabled = false; btn.textContent = isSignup ? 'Create my account' : 'Sign in';
     }
   };
+  if (isSignup) {
+    const stateEl = $('#aState'); const instEl = $('#aInstitution'); const campusEl = $('#aCampus');
+    stateEl.onchange = () => { instEl.innerHTML = '<option value="">Choose institution</option>' + institutionOpts('', false, stateEl.value); campusEl.innerHTML = '<option value="">Choose campus</option>'; const other = $('#aInstitutionOtherWrap'); if (other) other.style.display = 'none'; };
+    instEl.onchange = () => { campusEl.innerHTML = '<option value="">Choose campus</option>' + campusOpts('', instEl.value, false); const other = $('#aInstitutionOtherWrap'); if (other) other.style.display = instEl.value === '__other__' ? '' : 'none'; };
+  }
   setTimeout(() => $(isSignup ? '#aName' : '#aEmail').focus(), 60);
+}
+
+/* ---------------- nationwide directory helpers ---------------- */
+function stateOpts(selected = 'All', includeAll = true) {
+  const vals = (includeAll ? ['All'] : []).concat(directory.states || []);
+  return vals.map(x => `<option value="${esc(x)}" ${x === selected ? 'selected' : ''}>${esc(x)}</option>`).join('');
+}
+function institutionOpts(selected = 'All', includeAll = true, state = '') {
+  let rows = directory.institutions || [];
+  if (state && state !== 'All') rows = rows.filter(x => x.state === state);
+  const vals = (includeAll ? [{ name: 'All' }] : []).concat(rows);
+  const known = vals.some(x => x.name === selected);
+  const html = vals.map(x => `<option value="${esc(x.name)}" ${x.name === selected ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+  if (includeAll) return html;
+  const otherSelected = selected && selected !== 'All' && !known ? ' selected' : '';
+  return html + `<option value="__other__"${otherSelected}>Other recognised tertiary institution</option>`;
+}
+function campusOpts(selected = 'All', institution = '', includeAll = true) {
+  const inst = (directory.institutions || []).find(x => x.name === institution);
+  const campuses = inst && Array.isArray(inst.campuses) ? inst.campuses : [];
+  const vals = (includeAll ? ['All'] : []).concat(campuses);
+  return vals.map(x => `<option value="${esc(x)}" ${x === selected ? 'selected' : ''}>${esc(x)}</option>`).join('');
+}
+function locationFields(prefix, values = {}, includeState = true) {
+  const state = values.state || me?.state || '';
+  const institution = values.institution || me?.institution || '';
+  const knownInstitution = (directory.institutions || []).some(x => x.name === institution);
+  const otherValue = institution && !knownInstitution ? institution : '';
+  return `<div class="form-grid location-fields">
+    ${includeState ? `<div class="form-field"><label for="${prefix}State">State</label><select id="${prefix}State"><option value="">Choose state</option>${stateOpts(state, false)}</select></div>` : ''}
+    <div class="form-field"><label for="${prefix}Institution">Institution</label><select id="${prefix}Institution"><option value="">Choose institution</option>${institutionOpts(institution, false, state)}</select></div>
+    <div class="form-field full-field" id="${prefix}InstitutionOtherWrap" style="display:${otherValue ? '' : 'none'}"><label for="${prefix}InstitutionOther">Institution name</label><input id="${prefix}InstitutionOther" maxlength="160" value="${esc(otherValue)}" placeholder="Enter recognised tertiary institution"></div>
+    <div class="form-field"><label for="${prefix}Campus">Campus</label><select id="${prefix}Campus"><option value="">Choose campus</option>${campusOpts(values.campus || me?.campus || '', knownInstitution ? institution : '', false)}</select></div>
+    <div class="form-field full-field"><label for="${prefix}Location">Preferred public location</label><input id="${prefix}Location" maxlength="200" value="${esc(values.preferredLocation || me?.preferredLocation || '')}" placeholder="e.g. COOU ICT gate, faculty car park, school gate"><small>Use a public campus landmark. Never enter a house, flat, hostel room or precise residential address.</small></div>
+  </div>`;
+}
+function bindLocationFields(prefix) {
+  const st = $('#' + prefix + 'State');
+  const inst = $('#' + prefix + 'Institution');
+  const campus = $('#' + prefix + 'Campus');
+  if (st) st.onchange = () => { if (inst) inst.innerHTML = '<option value="">Choose institution</option>' + institutionOpts('', false, st.value); if (campus) campus.innerHTML = '<option value="">Choose campus</option>'; const other = $('#' + prefix + 'InstitutionOtherWrap'); if (other) other.style.display = 'none'; };
+  if (inst) inst.onchange = () => { if (campus) campus.innerHTML = '<option value="">Choose campus</option>' + campusOpts('', inst.value, false); const other = $('#' + prefix + 'InstitutionOtherWrap'); if (other) other.style.display = inst.value === '__other__' ? '' : 'none'; };
+}
+function selectedInstitution(prefix) {
+  const select = $('#' + prefix + 'Institution');
+  if (!select) return '';
+  if (select.value === '__other__') return String($('#' + prefix + 'InstitutionOther')?.value || '').trim().slice(0, 160);
+  return select.value;
+}
+function shareUrl(text, url = location.href) {
+  if (navigator.share) navigator.share({ title: 'CRI Campus Thrift Hub', text, url }).catch(() => {});
+  else { navigator.clipboard?.writeText(url).then(() => toast('Link copied — share it on WhatsApp, Telegram or Facebook.')).catch(() => toast(url)); }
+}
+
+/* ---------------- social sharing: invites + branded listing posters ---------------- */
+function referralLink(code) {
+  return location.origin + '/#/?ref=' + encodeURIComponent(code || '');
+}
+
+async function copyText(text, successMessage) {
+  try {
+    if (navigator.clipboard && window.isSecureContext !== false) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const input = document.createElement('textarea');
+      input.value = text;
+      input.setAttribute('readonly', '');
+      input.style.position = 'fixed'; input.style.opacity = '0';
+      document.body.appendChild(input); input.select();
+      document.execCommand('copy'); input.remove();
+    }
+    toast(successMessage || 'Copied to clipboard.');
+    return true;
+  } catch (e) {
+    toast(text, true);
+    return false;
+  }
+}
+
+async function referralShareData() {
+  if (!me) return null;
+  let code = me.referralCode || '';
+  if (!code) {
+    try {
+      const d = await api('/api/rewards');
+      code = d.referralCode || '';
+      if (code) me.referralCode = code;
+    } catch (e) {}
+  }
+  const url = referralLink(code);
+  return {
+    code,
+    url,
+    text: 'Join me on CRI Campus Thrift Hub — a nationwide Nigerian student marketplace for fairly-used essentials, Free Corner giveaways and safer campus transactions. Create your free account here: ' + url
+  };
+}
+
+function openInvitePanel(data) {
+  if (!data) return openAuth('signup');
+  const root = $('#modalRoot');
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal invite-modal" role="dialog" aria-modal="true" aria-labelledby="inviteTitle">
+    <button class="modal-close" id="inviteClose" aria-label="Close">×</button>
+    <span class="eyebrow"><i></i>Campus growth</span>
+    <h2 id="inviteTitle">Invite someone to join</h2>
+    <p class="modal-intro">Share your referral link with a classmate, friend or campus community. Your existing Campus Rewards referral tracking stays active.</p>
+    <div class="invite-link-box"><small>Your referral link</small><b>${esc(data.code || 'Referral link')}</b><code>${esc(data.url)}</code></div>
+    <div class="invite-actions">
+      <button class="button button-primary" id="inviteNative">📤 Native share</button>
+      <button class="button button-quiet" id="inviteWhatsApp">WhatsApp</button>
+      <button class="button button-quiet" id="inviteTelegram">Telegram</button>
+      <button class="button button-quiet" id="inviteFacebook">Facebook</button>
+      <button class="button button-quiet" id="inviteCopy">Copy invite link</button>
+    </div>
+  </div></div>`;
+  document.body.classList.add('modal-open');
+  const close = () => { root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+  $('#inviteClose').onclick = close;
+  root.querySelector('.modal-backdrop').onclick = e => { if (e.target.classList.contains('modal-backdrop')) close(); };
+  $('#inviteNative').onclick = async () => {
+    if (!navigator.share) return copyText(data.url, 'Invite link copied — share it with your classmates.');
+    try { await navigator.share({ title: 'Join CRI Campus Thrift Hub', text: data.text, url: data.url }); }
+    catch (e) { if (e.name !== 'AbortError') toast('Invite link: ' + data.url); }
+  };
+  $('#inviteWhatsApp').onclick = () => window.open('https://wa.me/?text=' + encodeURIComponent(data.text), '_blank', 'noopener');
+  $('#inviteTelegram').onclick = () => window.open('https://t.me/share/url?url=' + encodeURIComponent(data.url) + '&text=' + encodeURIComponent(data.text), '_blank', 'noopener');
+  $('#inviteFacebook').onclick = () => window.open('https://www.facebook.com/sharer/sharer.php?u=' + encodeURIComponent(data.url), '_blank', 'noopener');
+  $('#inviteCopy').onclick = () => copyText(data.url, 'Invite link copied — share it with your classmates.');
+}
+
+async function shareInvite() {
+  if (!me) return openAuth('signup');
+  const data = await referralShareData();
+  if (!data) return;
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Join CRI Campus Thrift Hub', text: data.text, url: data.url }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  openInvitePanel(data);
+}
+
+function listingLink(item) {
+  return location.origin + '/#/item/' + encodeURIComponent(item.id);
+}
+function listingShareText(item) {
+  const free = item.listingType === 'free' || item.isFree || Number(item.price) === 0;
+  return `Check out “${item.title}” on CRI Campus Thrift Hub — ${free ? 'FREE' : naira(item.price)}. Safer campus trading with protected payment handling where applicable and VICX support for investigating fraud or misconduct: ${listingLink(item)}`;
+}
+async function copyListingLink(item) {
+  return copyText(listingLink(item), 'Listing link copied.');
+}
+async function shareListing(item) {
+  const url = listingLink(item);
+  try {
+    if (navigator.share) { await navigator.share({ title: item.title, text: listingShareText(item), url }); return; }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  await copyListingLink(item);
+}
+
+let posterState = null;
+function posterFileName(item, format) {
+  const stem = String(item.title || 'cri-listing').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'cri-listing';
+  return `cri-${stem}-${format}-poster.png`;
+}
+function posterRoundRect(ctx, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function posterLines(ctx, text, maxWidth, maxLines) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const lines = [];
+  let line = '';
+  words.forEach(word => {
+    const next = line ? line + ' ' + word : word;
+    if (!line || ctx.measureText(next).width <= maxWidth) line = next;
+    else { lines.push(line); line = word; }
+  });
+  if (line) lines.push(line);
+  if (lines.length > maxLines) {
+    lines.length = maxLines;
+    let last = lines[maxLines - 1];
+    while (last.length > 3 && ctx.measureText(last + '…').width > maxWidth) last = last.slice(0, -1);
+    lines[maxLines - 1] = last + '…';
+  }
+  return lines;
+}
+function posterLocation(item) {
+  return [item.campus, item.institution, item.state].filter(Boolean).join(' · ') || 'Nationwide campus marketplace';
+}
+function posterPrice(item) {
+  return item.listingType === 'free' || item.isFree || Number(item.price) === 0 ? 'FREE' : naira(item.price);
+}
+function posterSafetyLines(item) {
+  const free = item.listingType === 'free' || item.isFree || Number(item.price) === 0;
+  return [
+    free ? '🎁 Free Corner: agree a safe public-campus collection' : '🔒 Payment may be protected in escrow until receipt confirmation',
+    '📍 Meet in public and keep conversations on-platform',
+    '🛡️ VICX records relevant signals to help investigate fraud or misconduct'
+  ];
+}
+function loadPosterImage(src) {
+  return new Promise((resolve, reject) => {
+    if (!src) return reject(new Error('No cover image'));
+    const img = new Image();
+    if (/^https?:/i.test(src)) img.crossOrigin = 'anonymous';
+    img.onload = () => img.naturalWidth ? resolve(img) : reject(new Error('Empty cover image'));
+    img.onerror = () => reject(new Error('Cover image unavailable'));
+    img.src = src;
+  });
+}
+function drawPosterImage(ctx, img, x, y, w, h, radius) {
+  const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+  const dw = img.naturalWidth * scale;
+  const dh = img.naturalHeight * scale;
+  posterRoundRect(ctx, x, y, w, h, radius);
+  ctx.save(); ctx.clip();
+  ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+  ctx.restore();
+}
+async function renderPoster(item, format, canvas) {
+  const story = format === 'story';
+  const width = 1080;
+  const height = story ? 1920 : 1080;
+  const imageY = 128;
+  const imageH = story ? 800 : 410;
+  const left = 64;
+  const right = width - 64;
+  canvas.width = width; canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  const bg = ctx.createLinearGradient(0, 0, width, height);
+  bg.addColorStop(0, '#102f28'); bg.addColorStop(.6, '#183b31'); bg.addColorStop(1, '#2f6652');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = '#d9edc8'; ctx.font = '900 30px Arial, sans-serif'; ctx.fillText('CRI', left, 48);
+  ctx.fillStyle = 'rgba(235,246,222,.84)'; ctx.font = '700 18px Arial, sans-serif'; ctx.fillText('CAMPUS THRIFT HUB  ·  NIGERIA', 132, 47);
+  ctx.fillStyle = '#f2c96c'; ctx.font = '800 17px Arial, sans-serif'; ctx.fillText('AVAILABLE ON THE MARKET', left, 94);
+  try {
+    const img = await loadPosterImage(item.photos && item.photos[0]);
+    drawPosterImage(ctx, img, 44, imageY, width - 88, imageH, 28);
+    const shade = ctx.createLinearGradient(0, imageY + imageH - 190, 0, imageY + imageH);
+    shade.addColorStop(0, 'rgba(8,23,18,0)'); shade.addColorStop(1, 'rgba(8,23,18,.75)');
+    ctx.fillStyle = shade; ctx.fillRect(44, imageY + imageH - 205, width - 88, 205);
+  } catch (e) {
+    posterRoundRect(ctx, 44, imageY, width - 88, imageH, 28); ctx.fillStyle = '#315f4c'; ctx.fill();
+    ctx.fillStyle = 'rgba(235,246,222,.82)'; ctx.font = '800 32px Arial, sans-serif'; ctx.textAlign = 'center'; ctx.fillText('FAIRLY USED · READY FOR CAMPUS', width / 2, imageY + imageH / 2); ctx.textAlign = 'left';
+  }
+  let y = imageY + imageH + (story ? 46 : 42);
+  ctx.fillStyle = '#f7f8ef'; ctx.font = '900 ' + (story ? 58 : 52) + 'px Arial, sans-serif';
+  posterLines(ctx, item.title, width - 128, story ? 3 : 2).forEach(line => { ctx.fillText(line, left, y); y += story ? 66 : 59; });
+  y += 8;
+  ctx.fillStyle = '#f2c96c'; ctx.font = '900 ' + (story ? 54 : 48) + 'px Arial, sans-serif'; ctx.fillText(posterPrice(item), left, y); y += story ? 66 : 58;
+  ctx.fillStyle = 'rgba(235,246,222,.84)'; ctx.font = '700 20px Arial, sans-serif';
+  posterLines(ctx, [item.condition, posterLocation(item)].filter(Boolean).join('  ·  '), width - 128, 2).forEach(line => { ctx.fillText(line, left, y); y += 28; });
+  y += 13;
+  const panelY = y;
+  const panelH = story ? 254 : 172;
+  posterRoundRect(ctx, left, panelY, right - left, panelH, 22); ctx.fillStyle = 'rgba(232,244,222,.13)'; ctx.fill();
+  ctx.fillStyle = '#f7f8ef'; ctx.font = '800 23px Arial, sans-serif'; ctx.fillText('SAFER CAMPUS TRADING', left + 25, panelY + 37);
+  ctx.fillStyle = 'rgba(235,246,222,.9)'; ctx.font = '600 19px Arial, sans-serif';
+  posterSafetyLines(item).forEach((line, i) => ctx.fillText(line, left + 25, panelY + 75 + i * 39));
+  const ctaY = story ? height - 145 : height - 104;
+  ctx.fillStyle = '#d9edc8'; ctx.font = '900 23px Arial, sans-serif'; ctx.fillText('VIEW THIS ITEM ON CRI CAMPUS THRIFT HUB', left, ctaY);
+  ctx.fillStyle = 'rgba(235,246,222,.78)'; ctx.font = '600 18px Arial, sans-serif';
+  ctx.fillText(listingLink(item).replace(/^https?:\/\//, '').slice(0, 78), left, ctaY + 32);
+  ctx.fillStyle = '#f2c96c'; ctx.font = '800 17px Arial, sans-serif'; ctx.fillText('BUY SMART  ·  SELL FAST  ·  REUSE WELL', left, height - 28);
+  return canvas;
+}
+function posterBlob(canvas) {
+  if (canvas.toBlob) return new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Poster export failed.')), 'image/png'));
+  return fetch(canvas.toDataURL('image/png')).then(r => r.blob());
+}
+async function openPosterStudio(item) {
+  if (!item || !item.id) return;
+  const root = $('#modalRoot');
+  posterState = { item, format: 'square' };
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal poster-modal" role="dialog" aria-modal="true" aria-labelledby="posterTitle">
+    <button class="modal-close" id="posterClose" aria-label="Close">×</button>
+    <span class="eyebrow"><i></i>CRI social poster</span>
+    <h2 id="posterTitle">Share your listing beautifully</h2>
+    <p class="modal-intro">Your item photo becomes a branded social post that markets CRI Campus Thrift Hub. It never includes your phone number, email, exact address or precise GPS location.</p>
+    <div class="poster-format-row"><button class="button button-primary button-small" data-poster-format="square">Square post</button><button class="button button-quiet button-small" data-poster-format="story">Story format</button></div>
+    <div class="poster-canvas-wrap"><canvas id="posterCanvas" aria-label="Generated CRI social poster preview"></canvas></div>
+    <div class="poster-actions"><button class="button button-primary" id="posterDownload">⬇ Download poster</button><button class="button button-quiet" id="posterShare">📤 Share poster</button><button class="button button-quiet" id="posterWhatsapp">Share on WhatsApp</button><button class="button button-quiet" id="posterCopy">Copy listing link</button></div>
+    <small class="poster-note">Safety copy is intentionally accurate: escrow/payment handling applies where enabled; VICX supports investigation of relevant fraud or misconduct signals but does not guarantee recovery.</small>
+  </div></div>`;
+  document.body.classList.add('modal-open');
+  const close = () => { posterState = null; root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+  $('#posterClose').onclick = close;
+  root.querySelector('.modal-backdrop').onclick = e => { if (e.target.classList.contains('modal-backdrop')) close(); };
+  const canvas = $('#posterCanvas');
+  const draw = async () => { canvas.classList.add('poster-loading'); try { await renderPoster(item, posterState.format, canvas); } finally { canvas.classList.remove('poster-loading'); } };
+  $$('[data-poster-format]').forEach(button => button.onclick = async () => { posterState.format = button.dataset.posterFormat; $$('[data-poster-format]').forEach(x => x.className = 'button button-quiet button-small'); button.className = 'button button-primary button-small'; await draw(); });
+  const downloadPoster = async () => {
+    const blob = await posterBlob(canvas);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = posterFileName(item, posterState.format);
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('Poster downloaded — share it with your contacts.');
+  };
+  const posterShareFallback = async () => {
+    const copied = await copyText(listingLink(item), 'Native sharing is unavailable here; listing link copied. Download the poster to attach it.');
+    if (!copied) toast('Native sharing is unavailable here. Use Download poster, then share the PNG from your device.', true);
+  };
+  $('#posterDownload').onclick = async () => { try { await downloadPoster(); } catch (e) { toast(e.message, true); } };
+  $('#posterShare').onclick = async () => {
+    try {
+      // Arena's Live Preview is a sandboxed iframe. Browsers expose navigator.share
+      // there but reject the actual call with NotAllowedError/Permission denied.
+      // Use the useful link-and-download fallback instead of surfacing that error.
+      if (window.top !== window.self) return posterShareFallback();
+      const blob = await posterBlob(canvas);
+      const file = typeof File === 'function' ? new File([blob], posterFileName(item, posterState.format), { type: 'image/png' }) : null;
+      if (file && navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ title: item.title, text: listingShareText(item), url: listingLink(item), files: [file] }); return; }
+      if (navigator.share) { await navigator.share({ title: item.title, text: listingShareText(item), url: listingLink(item) }); toast('Listing link shared. Download the poster to attach the image where needed.'); return; }
+      await posterShareFallback();
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      await posterShareFallback();
+    }
+  };
+  $('#posterWhatsapp').onclick = () => window.open('https://wa.me/?text=' + encodeURIComponent(listingShareText(item) + ' ' + listingLink(item)), '_blank', 'noopener');
+  $('#posterCopy').onclick = () => copyListingLink(item);
+  await draw();
 }
 
 /* ---------------- view: home ---------------- */
@@ -437,116 +966,94 @@ async function viewHome() {
     api('/api/stats'),
     api('/api/items?featured=6').catch(() => ({ items: [] }))
   ]);
-  const catOpts = ['All', ...settings.categories].map(c => `<option>${esc(c)}</option>`).join('');
+  const catOpts = ['All', ...settings.categories].map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  const categoryChips = settings.categories.map(c => `<button class="chip-button" data-home-cat="${esc(c)}">${esc(c)}</button>`).join('');
+  const locationProof = stats.states || stats.institutions ? `<span class="hero-proof">${stats.states || 0} state${stats.states === 1 ? '' : 's'} represented · ${stats.institutions || 0} institution${stats.institutions === 1 ? '' : 's'} represented</span>` : '';
   $('#screen').innerHTML = `
   <div class="page-shell">
     <section class="home-hero">
       <div class="home-hero-shade"></div>
       <div class="home-hero-inner">
         <div class="home-hero-copy">
-          <span class="eyebrow home-hero-eyebrow"><i></i>CRI · Classic Resource Innovation Ltd</span>
+          <span class="eyebrow home-hero-eyebrow"><i></i>CRI · Classic Resource Innovation Ltd · Nigeria</span>
           <h1>Buy smart, sell fast —<br>everything <span>fairly used.</span></h1>
-          <p>The student marketplace for textbooks, gadgets, furniture and everyday essentials. Every listing shows its price tag and the exact commission charged — no surprises.</p>
+          <p>The nationwide Nigerian student marketplace for textbooks, gadgets, furniture and everyday essentials. COOU and Anambra are priority launch communities, while every state and recognised tertiary institution can participate.</p>
           <form class="home-hero-search" id="heroSearch">
-            <div class="form-field">
-              <label for="hsCat">Category</label>
-              <select id="hsCat">${catOpts}</select>
-            </div>
-            <div class="form-field">
-              <label for="hsQ">What are you looking for?</label>
-              <input id="hsQ" type="text" placeholder='e.g. "engineering textbook", "fan", "sneakers"'>
-            </div>
+            <div class="form-field"><label for="hsCat">Category</label><select id="hsCat">${catOpts}</select></div>
+            <div class="form-field"><label for="hsQ">What are you looking for?</label><input id="hsQ" type="text" placeholder="e.g. engineering textbook, fan, sneakers"></div>
             <button class="button button-primary home-search-button" type="submit">Browse the market</button>
           </form>
+          <div class="hero-proof-row"><span class="hero-proof">First 3 purchases · 0% buyer fee</span><span class="hero-proof">${sellerRate()}% seller commission</span>${locationProof}</div>
         </div>
-        <div class="hero-art" aria-hidden="true">
+        <div class="hero-art" aria-label="Nationwide marketplace highlights">
           <div class="hero-art-map"></div>
-          <div class="hero-3d" id="hero3d"></div>
-          <div class="hero-tag t1"><b>📐 Textbook</b><small>₦4,500 · Like new</small></div>
-          <div class="hero-tag t2"><b>💻 Laptop</b><small>₦95,000 · Fairly used</small></div>
-          <div class="hero-tag t3"><b>👟 Sneakers</b><small>₦12,000 · Fairly used</small></div>
-          <div class="hero-tag t4"><b>🎧 Headphones</b><small>₦8,000 · Like new</small></div>
-          <span class="hero-3d-hint">drag ✦ click a crystal ✦ scroll to scatter</span>
+          <div class="campus-market-visual" aria-label="CRI Campus Market Loop visual">
+            <div class="hub-orbit hub-orbit-one"></div><div class="hub-orbit hub-orbit-two"></div><div class="hub-orbit hub-orbit-three"></div>
+            <span class="hub-route hub-route-a"></span><span class="hub-route hub-route-b"></span><span class="hub-route hub-route-c"></span><span class="hub-route hub-route-d"></span>
+            <div class="hub-core"><span class="hub-core-mark">CRI</span><strong>MARKET<br>LOOP</strong><small>buy · sell · share</small></div>
+            <div class="hub-node hub-node-study"><span>▤</span><b>Study kit</b><small>texts + notes</small></div>
+            <div class="hub-node hub-node-tech"><span>◈</span><b>Tech desk</b><small>gadgets + tools</small></div>
+            <div class="hub-node hub-node-home"><span>⌂</span><b>Hostel home</b><small>furniture + more</small></div>
+            <div class="hub-node hub-node-free"><span>✦</span><b>Free Corner</b><small>share locally</small></div>
+            <div class="hub-caption"><i></i>One trusted loop for student life</div>
+          </div>
+          <div class="hero-art-label">NATIONWIDE · CAMPUS-LED</div>
+          <div class="hero-tag t1"><b>🇳🇬 Nationwide</b><small>Built for Nigerian campuses</small></div>
+          <div class="hero-tag t2"><b>🎁 Free Corner</b><small>Give usable items a second life</small></div>
+          <div class="hero-tag t3"><b>🔒 Escrow</b><small>Seller payout after receipt</small></div>
+          <div class="hero-tag t4"><b>📍 COOU + Anambra</b><small>Priority launch communities</small></div>
         </div>
       </div>
     </section>
 
     <div class="home-stats">
-      <div class="stat-card"><span class="stat-icon">🛍️</span><div><h3>${stats.items}</h3><p>items on the market</p></div></div>
-      <div class="stat-card"><span class="stat-icon">🎓</span><div><h3>${stats.students}</h3><p>students trading</p></div></div>
+      <div class="stat-card"><span class="stat-icon">🛍️</span><div><h3>${stats.items}</h3><p>available items</p></div></div>
+      <div class="stat-card"><span class="stat-icon">🎓</span><div><h3>${stats.students}</h3><p>registered students</p></div></div>
       <div class="stat-card"><span class="stat-icon">✅</span><div><h3>${stats.sold}</h3><p>items re-homed</p></div></div>
     </div>
 
+    <section class="quick-actions" style="margin-top:22px">
+      <button class="quick-action" data-nav="market"><span>🛍️</span><b>Browse market</b><small>Find fairly-used essentials</small></button>
+      <button class="quick-action" data-nav="free"><span>🎁</span><b>Free Corner</b><small>Giveaways with safe collection</small></button>
+      <button class="quick-action" data-nav="need"><span>🔎</span><b>I Need It</b><small>Post a request with your budget</small></button>
+      ${me ? '<button class="quick-action" data-nav="rewards"><span>⭐</span><b>Campus Rewards</b><small>Refer friends and earn points</small></button><button class="quick-action" id="homeInvite"><span>🤝</span><b>Invite someone to join</b><small>Share your referral link</small></button>' : '<button class="quick-action" id="homeJoin"><span>🎓</span><b>Join nationwide</b><small>Create a free student account</small></button>'}
+    </section>
+
     <section style="margin-top:38px">
-      <div class="section-heading">
-        <div>
-          <span class="eyebrow"><i></i>Fresh on the market</span>
-          <h2>Latest listings</h2>
-          <p>Newest fairly-used items from students on campus.</p>
-        </div>
-        <button class="button button-quiet" data-nav="market">View all items</button>
-      </div>
+      <div class="section-heading"><div><span class="eyebrow"><i></i>Fresh on the market</span><h2>Latest listings</h2><p>Newest approved items from students. No invented marketplace data.</p></div><button class="button button-quiet" data-nav="market">View all items</button></div>
       <div class="item-grid">${feat.items.map(itemCardHtml).join('') || emptyState('📦', 'Nothing listed yet', 'Be the first to sell something — your listing will appear right here.')}</div>
     </section>
 
-    <section style="margin-top:38px">
-      <div class="section-heading">
-        <div>
-          <span class="eyebrow"><i></i>How it works</span>
-          <h2>Selling is simple, buying is honest</h2>
-        </div>
-      </div>
+    <section style="margin-top:38px"><div class="section-heading"><div><span class="eyebrow"><i></i>Built for campus life</span><h2>Trade with clarity</h2></div></div>
       <div class="how-grid">
-        <div class="how-card"><span class="how-num">1</span><h3>Snap &amp; list</h3><p>Take photos of your fairly-used item, add a price tag and post it in under two minutes. The commission is calculated for you.</p></div>
-        <div class="how-card"><span class="how-num">2</span><h3>Browse &amp; chat</h3><p>Buyers sign in, explore the market and message sellers directly to ask questions or negotiate.</p></div>
-        <div class="how-card"><span class="how-num">3</span><h3>Pay safely — escrow</h3><p>Book it, pay, and your money is <b>held in escrow</b>: the seller only gets paid after you confirm you've received the item. Sold items carry the official CRI SOLD seal.</p></div>
+        <div class="how-card"><span class="how-num">1</span><h3>Choose your campus</h3><p>Register with a state, institution, campus and broad preferred meetup area. Precise residential addresses stay private.</p></div>
+        <div class="how-card"><span class="how-num">2</span><h3>Ask or list</h3><p>Sell an item, give it away in Free Corner, or post an I Need It request with your budget and safe location.</p></div>
+        <div class="how-card"><span class="how-num">3</span><h3>Pay safely — escrow</h3><p>${buyerPolicyCopy()} Paystack or the existing payment flow protects escrow; sellers receive funds only after receipt is confirmed.</p></div>
       </div>
     </section>
 
-    <section class="cta-band">
-      <div>
-        <h2>Got something you no longer use?</h2>
-        <p>Turn it into cash for the next semester. Listing is free — a transparent ${settings.commissionRate}% commission is charged on every sale.</p>
-      </div>
-      <button class="button button-accent" data-nav="sell" style="position:relative">＋ Sell an item</button>
+    <section class="install-banner" style="margin-top:28px"><div><span class="eyebrow"><i></i>Installable PWA</span><h2>Keep CRI Thrift Hub one tap away</h2><p>Install this website from your browser. Android and iPhone use the same account, listings, messages and wallet — this is not a separate App Store or Play Store app.</p></div><button class="button button-primary" id="homeInstall">Install / instructions</button></section>
+
+    <section class="cta-band"><div><h2>Got something you no longer use?</h2><p>Listing is free. ${buyerPolicyCopy()} Sellers pay a fixed ${sellerRate()}% commission on marketplace sales.</p></div><button class="button button-accent" data-nav="sell" style="position:relative">＋ Sell an item</button></section>
+
+    <section class="home-discovery" style="margin-top:38px">
+      <div class="section-heading"><div><span class="eyebrow"><i></i>Explore by category</span><h2>What are you looking for?</h2><p>Browse real listings as they are added by students.</p></div><button class="button button-quiet" data-nav="market">View all</button></div>
+      <div class="chip-row">${categoryChips || '<span class="muted">Categories will appear here as the market grows.</span>'}</div>
+      <div class="chip-row" style="margin-top:10px"><button class="chip-button" data-home-type="deal">🔥 Campus Deals</button><button class="chip-button" data-home-type="clearance">📦 Hostel Clearance Sales</button><button class="chip-button" data-home-type="free">🎁 Free Corner</button></div>
     </section>
   </div>`;
 
-  $('#heroSearch').onsubmit = e => {
-    e.preventDefault();
-    marketFilters = { search: $('#hsQ').value.trim(), category: $('#hsCat').value, condition: 'All', sort: 'newest' };
-    if (me) nav('market'); else { openAuth('signup'); }
-  };
+  $('#heroSearch').onsubmit = e => { e.preventDefault(); marketFilters = { ...marketFilters, search: $('#hsQ').value.trim(), category: $('#hsCat').value }; nav('market'); };
+  $$('.chip-button').forEach(b => b.onclick = () => { marketFilters = { ...marketFilters, ...(b.dataset.homeCat ? { category: b.dataset.homeCat } : { listingType: b.dataset.homeType }) }; nav('market'); });
+  $('#homeInstall').onclick = installApp;
+  const hj = $('#homeJoin'); if (hj) hj.onclick = () => openAuth('signup');
+  const hi = $('#homeInvite'); if (hi) hi.onclick = shareInvite;
   bindCards();
-  mountHero3D();
 }
 
-/* ---------------- 3D hero + card tilt ---------------- */
-const scriptLoads = {};
-function loadScript(src) {
-  if (scriptLoads[src]) return scriptLoads[src];
-  scriptLoads[src] = new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = src;
-    s.onload = resolve;
-    s.onerror = () => { delete scriptLoads[src]; reject(new Error('failed to load ' + src)); };
-    document.head.appendChild(s);
-  });
-  return scriptLoads[src];
-}
-
-function mountHero3D() {
-  const el = $('#hero3d');
-  if (!el) return;
-  const reduceMotion = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (reduceMotion || hero3dStop) return; // static hero for reduced-motion users
-  Promise.all([loadScript('/vendor/three.min.js'), loadScript('/hero3d.js?v=2')])
-    .then(() => {
-      if (!document.body.contains(el)) return; // user already navigated away
-      hero3dStop = window.initHero3D(el) || null;
-    })
-    .catch(() => { /* CDN-free local files — if even these fail, CSS hero stands */ });
-}
+/* ---------------- campus-market hero + card tilt ---------------- */
+// The home hero is intentionally CSS/HTML only: no prism, crystal or Three.js
+// scene is loaded, so the visual remains crisp, lightweight and installable.
 
 /* pointer-tracking 3D tilt on cards (fine pointers only, never on touch) */
 const tiltAllowed = window.matchMedia
@@ -584,42 +1091,36 @@ if (tiltAllowed) {
 /* ---------------- view: market ---------------- */
 async function viewMarket() {
   const f = marketFilters;
-  const q = new URLSearchParams({ search: f.search, category: f.category, condition: f.condition, sort: f.sort, includeSold: '1' });
+  const q = new URLSearchParams({ search: f.search || '', category: f.category || 'All', condition: f.condition || 'All', listingType: f.listingType || 'All', state: f.state || 'All', institution: f.institution || 'All', campus: f.campus || 'All', sort: f.sort || 'newest', includeSold: '1' });
   const d = await api('/api/items?' + q.toString());
-  const catOpts = ['All', ...settings.categories].map(c => `<option ${c === f.category ? 'selected' : ''}>${esc(c)}</option>`).join('');
-  const condOpts = ['All', ...settings.conditions].map(c => `<option ${c === f.condition ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  const catOpts = ['All', ...settings.categories].map(c => `<option value="${esc(c)}" ${c === f.category ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  const condOpts = ['All', ...settings.conditions].map(c => `<option value="${esc(c)}" ${c === f.condition ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  const typeOpts = [['All', 'All listings'], ['sale', 'For sale'], ['deal', 'Campus Deals'], ['clearance', 'Hostel Clearance Sales'], ['free', 'Free Corner']].map(([v, l]) => `<option value="${v}" ${v === f.listingType ? 'selected' : ''}>${l}</option>`).join('');
   $('#screen').innerHTML = `
   <div class="page-shell">
-    <div class="page-intro">
-      <span class="eyebrow"><i></i>The market</span>
-      <h1>Browse fairly-used items</h1>
-      <p>Every price tag includes a clear ${settings.commissionRate}% marketplace commission, shown before you buy.</p>
+    <div class="page-intro" style="display:flex;justify-content:space-between;align-items:end;gap:16px;flex-wrap:wrap">
+      <div><span class="eyebrow"><i></i>The market · nationwide Nigeria</span><h1>Browse campus items</h1><p>${buyerPolicyCopy()} Filter by state, institution or campus without exposing precise residential addresses.</p></div>
+      <button class="button button-quiet" data-nav="free">🎁 Free Corner</button>
     </div>
-    <div class="market-toolbar">
-      <div class="feed-search">
-        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
-        <input id="mkQ" type="text" placeholder="Search items…" value="${esc(f.search)}" aria-label="Search items">
-      </div>
+    <div class="market-toolbar market-toolbar-wide">
+      <div class="feed-search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><input id="mkQ" type="text" placeholder="Search items, institutions or campuses…" value="${esc(f.search || '')}" aria-label="Search items"></div>
+      <select class="pill-select" id="mkType" aria-label="Listing type">${typeOpts}</select>
       <select class="pill-select" id="mkCat" aria-label="Category">${catOpts}</select>
       <select class="pill-select" id="mkCond" aria-label="Condition">${condOpts}</select>
-      <select class="pill-select" id="mkSort" aria-label="Sort">
-        <option value="newest" ${f.sort === 'newest' ? 'selected' : ''}>Newest first</option>
-        <option value="price-asc" ${f.sort === 'price-asc' ? 'selected' : ''}>Price: low → high</option>
-        <option value="price-desc" ${f.sort === 'price-desc' ? 'selected' : ''}>Price: high → low</option>
-      </select>
+      <select class="pill-select" id="mkState" aria-label="State"><option value="All">All states</option>${stateOpts(f.state || 'All', false)}</select>
+      <select class="pill-select" id="mkInst" aria-label="Institution"><option value="All">All institutions</option>${institutionOpts(f.institution || 'All', false, f.state || '')}</select>
+      <select class="pill-select" id="mkCampus" aria-label="Campus"><option value="All">All campuses</option>${campusOpts(f.campus || 'All', f.institution || '', false)}</select>
+      <select class="pill-select" id="mkSort" aria-label="Sort"><option value="newest" ${f.sort === 'newest' ? 'selected' : ''}>Newest first</option><option value="price-asc" ${f.sort === 'price-asc' ? 'selected' : ''}>Price: low → high</option><option value="price-desc" ${f.sort === 'price-desc' ? 'selected' : ''}>Price: high → low</option></select>
     </div>
     <p class="result-count" id="mkCount">${d.items.length} item${d.items.length === 1 ? '' : 's'} found</p>
-    <div class="item-grid" id="mkGrid">${d.items.map(itemCardHtml).join('') || emptyState('🔍', 'No items match', 'Try a different search, category or condition.')}</div>
+    <div class="item-grid" id="mkGrid">${d.items.map(itemCardHtml).join('') || emptyState('🔍', 'No items match', 'Try a different search, category, campus or listing type.')}</div>
   </div>`;
-  const rerun = () => {
-    marketFilters = { search: $('#mkQ').value.trim(), category: $('#mkCat').value, condition: $('#mkCond').value, sort: $('#mkSort').value };
-    viewMarket();
-  };
+  const rerun = () => { marketFilters = { search: $('#mkQ').value.trim(), category: $('#mkCat').value, condition: $('#mkCond').value, listingType: $('#mkType').value, state: $('#mkState').value, institution: $('#mkInst').value, campus: $('#mkCampus').value, sort: $('#mkSort').value }; viewMarket(); };
   let deb;
   $('#mkQ').oninput = e => { clearTimeout(deb); deb = setTimeout(() => { marketFilters.search = e.target.value.trim(); viewMarket(); }, 380); };
-  $('#mkCat').onchange = rerun;
-  $('#mkCond').onchange = rerun;
-  $('#mkSort').onchange = rerun;
+  ['#mkType', '#mkCat', '#mkCond', '#mkState', '#mkInst', '#mkCampus', '#mkSort'].forEach(sel => $(sel).onchange = rerun);
+  $('#mkState').onchange = () => { marketFilters.state = $('#mkState').value; marketFilters.institution = 'All'; marketFilters.campus = 'All'; viewMarket(); };
+  $('#mkInst').onchange = () => { marketFilters.institution = $('#mkInst').value; marketFilters.campus = 'All'; viewMarket(); };
   bindCards();
 }
 
@@ -632,6 +1133,11 @@ async function viewItem(r) {
   const main = it.photos && it.photos.length ? it.photos : [];
   const sold = it.status === 'sold';
   const booked = it.status === 'booked';
+  const free = it.listingType === 'free' || it.isFree;
+  const freeInterests = free && own ? (await api('/api/free-interests?itemId=' + encodeURIComponent(it.id)).catch(() => ({ interests: [] }))).interests : [];
+  const savedItems = !own && me ? (await api('/api/saves').catch(() => ({ saves: [] }))).saves : [];
+  const isSaved = savedItems.some(x => x.itemId === it.id);
+  const offers = own ? (await api('/api/offers').catch(() => ({ offers: [] }))).offers.filter(x => x.itemId === it.id) : [];
   const photoHtml = main.length
     ? `<img src="${esc(main[0])}" id="galleryMain" alt="${esc(it.title)}">`
     : `<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='800' height='600'%3E%3Crect width='800' height='600' fill='%23eef1ec'/%3E%3Ctext x='400' y='310' font-size='90' text-anchor='middle' fill='%23b7c4b9' font-family='Arial'%3E%F0%9F%93%A6%3C/text%3E%3C/svg%3E" alt="">`;
@@ -642,6 +1148,8 @@ async function viewItem(r) {
   let statusBlock = '';
   if (sold) {
     statusBlock = `<div class="notice-card"><strong>✅ This item is sold</strong><p>It now carries the official CRI SOLD seal. Browse the market for something similar.</p></div>`;
+  } else if (free && own) {
+    statusBlock = `<div class="booked-panel"><h4>🎁 Free Corner interests</h4><p>Choose a recipient, then agree collection at a safe public campus point. No commission is charged.</p><div class="free-interest-list">${freeInterests.length ? freeInterests.map(x => `<div class="free-interest-row"><div><b>${esc(x.requester?.name || 'Student')}</b><small>${esc(x.requester?.institution || '')}${x.requester?.campus ? ' · ' + esc(x.requester.campus) : ''}</small><p>${esc(x.message || 'No message.')}</p></div><span class="status-badge status-${x.status === 'selected' ? 'confirmed' : x.status === 'declined' ? 'declined' : x.status === 'collected' ? 'released' : 'active'}"><i></i>${esc(x.status)}</span>${x.collectionLocation ? `<small>📍 ${esc(x.collectionLocation)}</small>` : ''}${x.status === 'pending' ? `<button class="button button-primary button-small" data-free-action="selected" data-interest="${esc(x.id)}">Select</button>` : ''}${x.status === 'selected' ? `<button class="button button-primary button-small" data-free-action="collected" data-interest="${esc(x.id)}">Mark collected</button>` : ''}</div>`).join('') : '<p style="color:var(--muted);font-size:12px">No one has expressed interest yet.</p>'}</div></div>`;
   } else if (booked && bk && bk.isMine && bkSt === 'active') {
     statusBlock = `
       <div class="booked-panel">
@@ -685,7 +1193,7 @@ async function viewItem(r) {
         <h4>${inEscrow ? '🔒 Payment held in escrow' : '🔒 Booked — awaiting payment'}</h4>
         ${inEscrow ? '' : '<div class="booked-countdown" data-countdown>…</div>'}
         <p>Booked by <b>${esc(bk.buyerName || 'a student')}</b>.${inEscrow
-          ? ` Their payment of <b>${naira(it.total)}</b> is <b>held in escrow</b> — you will receive <b>${naira(it.price)}</b> in your wallet once they confirm receiving the item (${naira(it.commission)} commission goes to CRI). Deliver the item, then mark it delivered.`
+          ? ` Their payment of <b>${naira(it.total)}</b> is <b>held in escrow</b> — you will receive <b>${naira(it.price)}</b> in your wallet once they confirm receiving the item (${naira(it.sellerCommission)} seller commission goes to CRI). Deliver the item, then mark it delivered.`
           : ' If they don\'t record payment before the timer ends, the item is released automatically.'}</p>
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
           ${bkSt === 'paid' ? '<button class="button button-primary" data-bkact="delivered">📦 Mark item as delivered</button>' : ''}
@@ -704,13 +1212,17 @@ async function viewItem(r) {
   let actions = '';
   if (own) {
     actions = `
-      <button class="button button-primary" id="editPriceBtn">Edit price</button>
+      ${free ? '' : '<button class="button button-primary" id="editPriceBtn">Edit price</button>'}
+      <button class="button button-accent" id="createPosterBtn">🎨 Create social poster</button>
+      <button class="button button-quiet" id="shareItemBtn">📤 Share listing</button>
       <button class="button button-quiet" id="toggleSoldBtn">${sold ? 'Mark as available' : 'Mark as sold'}</button>
       <button class="button button-danger" id="deleteItemBtn">Delete listing</button>
       <a class="button button-quiet" href="#/my-listings" style="text-decoration:none">Go to my listings</a>`;
   } else if (!sold) {
     actions = `
-      ${booked ? '' : '<button class="button button-primary" id="bookBtn">🗓️ Book for 24 hours</button>'}
+      ${booked ? '' : (free ? '<button class="button button-primary" id="freeInterestBtn">🎁 Express interest</button>' : '<button class="button button-primary" id="bookBtn">🗓️ Book for 24 hours</button><button class="button button-quiet" id="offerBtn">💬 Make an offer</button>')}
+      ${me ? `<button class="button button-quiet" id="saveItemBtn">${isSaved ? '♥ Saved' : '♡ Save item'}</button>` : ''}
+      <button class="button button-quiet" id="shareItemBtn">📤 Share listing</button>
       <button class="button button-quiet" id="msgSellerBtn">💬 Message seller</button>`;
   }
 
@@ -741,16 +1253,17 @@ async function viewItem(r) {
           </div>
           <h1>${esc(it.title)}</h1>
           <div class="commission-preview" style="margin:4px 0 16px">
-            <h4>💰 Price breakdown</h4>
-            <dl>
+            <h4>${free ? '🎁 Free Corner giveaway' : '💰 Price breakdown'}</h4>
+            ${free ? '<p style="margin:0">This item is listed at no cost and carries no buyer or seller commission. Express interest and agree a safe public-campus collection point.</p>' : `<dl>
               <dt>Price tag</dt><dd>${naira(it.price)}</dd>
-              <dt>Buyer commission (5%)</dt><dd>${naira(it.buyerCommission || it.commission)}</dd>
+              <dt>Buyer commission (${it.buyerCommissionRate ?? 0}%)</dt><dd>${naira(it.buyerCommission ?? it.commission)}</dd>
               <div class="grand"><dt>Buyer pays</dt><dd>${naira(it.totalBuyerPays || it.total)}</dd></div>
-              <dt>Seller commission (5%)</dt><dd>−${naira(it.sellerCommission)}</dd>
+              <dt>Seller commission (${it.sellerCommissionRate ?? sellerRate()}%)</dt><dd>−${naira(it.sellerCommission)}</dd>
               <div class="grand"><dt>Seller receives after confirmation</dt><dd>${naira(it.sellerReceives)}</dd></div>
-            </dl>
+            </dl>`}
           </div>
           ${statusBlock}
+          ${own && !free && offers.length ? `<div class="offer-panel"><h4>💬 Offers on this listing</h4>${offers.map(o => `<div class="offer-row"><div><b>${naira(o.amount)}</b><small>${esc(o.buyer?.name || 'Student')} · ${esc(o.message || 'No message')} · ${timeAgo(o.createdAt)}</small></div><span class="status-badge status-${o.status === 'accepted' ? 'confirmed' : o.status === 'declined' ? 'declined' : 'active'}"><i></i>${esc(o.status)}</span>${o.status === 'pending' ? `<button class="button button-primary button-small" data-offer-action="accept" data-offer-id="${esc(o.id)}">Accept</button><button class="button button-danger button-small" data-offer-action="decline" data-offer-id="${esc(o.id)}">Decline</button>` : ''}</div>`).join('')}</div>` : ''}
           <div class="detail-actions">${actions}</div>
         </div>
         <div class="detail-card">
@@ -792,6 +1305,12 @@ async function viewItem(r) {
   });
   const book = $('#bookBtn');
   if (book) book.onclick = () => confirmBook(it);
+  $$('[data-free-action]').forEach(b => b.onclick = async () => { try { let collectionLocation = ''; if (b.dataset.freeAction === 'selected') { collectionLocation = prompt('Enter a public campus collection point (not a room or home address):', it.collectionLocation || '') || ''; if (!collectionLocation) return; } await api('/api/free-interests/' + b.dataset.interest, { method: 'PATCH', body: { action: b.dataset.freeAction, collectionLocation } }); toast(b.dataset.freeAction === 'selected' ? 'Recipient selected — collection point recorded.' : 'Giveaway marked as collected.'); route(); } catch (e) { toast(e.message, true); } });
+  const freeInterest = $('#freeInterestBtn');
+  if (freeInterest) freeInterest.onclick = () => expressFreeInterest(it);
+  const offerBtn = $('#offerBtn');
+  if (offerBtn) offerBtn.onclick = () => makeOffer(it);
+  $$('[data-offer-action]').forEach(b => b.onclick = async () => { try { const r = await api('/api/offers/' + b.dataset.offerId, { method: 'PATCH', body: { action: b.dataset.offerAction } }); toast(b.dataset.offerAction === 'accept' ? 'Offer accepted — the buyer can now pay within 24 hours.' : 'Offer declined.'); route(); } catch (e) { toast(e.message, true); } });
   const paystackPay = $('#paystackPayBtn');
   if (paystackPay) paystackPay.onclick = async () => {
     paystackPay.disabled = true; paystackPay.textContent = 'Opening Paystack…';
@@ -800,6 +1319,9 @@ async function viewItem(r) {
       window.location.href = p.authorizationUrl;
     } catch (e) { paystackPay.disabled = false; paystackPay.textContent = '💳 Pay securely with Paystack'; toast(e.message, true); }
   };
+  const saveBtn = $('#saveItemBtn');
+  let saved = isSaved;
+  if (saveBtn) saveBtn.onclick = async () => { try { if (saved) { await api('/api/saves/' + it.id, { method: 'DELETE' }); saved = false; saveBtn.textContent = '♡ Save item'; toast('Removed from saved items.'); } else { await api('/api/saves', { method: 'POST', body: { itemId: it.id } }); saved = true; saveBtn.textContent = '♥ Saved'; toast('Saved to your wishlist.'); } } catch (e) { toast(e.message, true); } };
   const msg = $('#msgSellerBtn');
   if (msg) msg.onclick = () => nav('messages', it.sellerId, 'item=' + it.id);
   const rep = $('[data-report]');
@@ -818,6 +1340,10 @@ async function viewItem(r) {
       route();
     } catch (e) { toast(e.message, true); }
   });
+  const createPoster = $('#createPosterBtn');
+  if (createPoster) createPoster.onclick = () => openPosterStudio(it);
+  const shareItem = $('#shareItemBtn');
+  if (shareItem) shareItem.onclick = () => shareListing(it);
   const ep = $('#editPriceBtn');
   if (ep) ep.onclick = () => editPrice(it);
   const ts = $('#toggleSoldBtn');
@@ -851,9 +1377,9 @@ function confirmRelease(d, itemTitle) {
       <div class="commission-preview">
         <h4>🔒 Escrow will be released</h4>
         <dl>
-          <dt>Seller payout after 5% fee</dt><dd>${naira(d.seller || (Number(d.price) - Number(d.fee)))}</dd>
-          <dt>Buyer commission (5%)</dt><dd>${naira(d.fee)}</dd>
-          <dt>Seller commission (5%)</dt><dd>${naira(d.sellerFee || Number(d.price) * 0.05)}</dd>
+          <dt>Seller payout after seller fee</dt><dd>${naira(d.seller || (Number(d.price) - Number(d.fee)))}</dd>
+          <dt>Buyer commission (stored booking split)</dt><dd>${naira(d.fee)}</dd>
+          <dt>Seller commission (${sellerRate()}%)</dt><dd>${naira(d.sellerFee || 0)}</dd>
           <div class="grand"><dt>Total buyer payment</dt><dd>${naira(d.total)}</dd></div>
         </dl>
       </div>
@@ -914,6 +1440,16 @@ function confirmReport(bookingId, itemTitle) {
   };
 }
 
+function makeOffer(it) {
+  if (!me) return openAuth('signin');
+  const root = $('#modalRoot');
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><button class="modal-close" id="ofClose" aria-label="Close">×</button><span class="eyebrow"><i></i>Negotiate safely</span><h2>Make an offer</h2><p class="modal-intro">${esc(it.title)} · listed at ${naira(it.price)}. Offers are private between you and the seller.</p><div class="form-field"><label for="ofAmount">Your offer (₦)</label><input id="ofAmount" type="number" min="100" max="${Number(it.price)}" step="50" value="${Math.max(100, Math.round(Number(it.price) * .9))}"></div><div class="form-field"><label for="ofMessage">Message (optional)</label><textarea id="ofMessage" maxlength="500" placeholder="Ask a question or suggest a safe campus meetup."></textarea></div><button class="button button-primary button-wide" id="ofSubmit">Send offer</button></div></div>`;
+  document.body.classList.add('modal-open');
+  const close = () => { root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+  $('#ofClose').onclick = close;
+  $('#ofSubmit').onclick = async () => { const amount = Number($('#ofAmount').value); if (!(amount >= 100 && amount <= Number(it.price))) return toast('Offer must be between ₦100 and the listed price.', true); try { await api('/api/offers', { method: 'POST', body: { itemId: it.id, amount, message: $('#ofMessage').value.trim() } }); close(); toast('Offer sent to the seller.'); route(); } catch (e) { toast(e.message, true); } };
+}
+
 function confirmBook(it) {
   const root = $('#modalRoot');
   root.innerHTML = `
@@ -922,12 +1458,12 @@ function confirmBook(it) {
       <button class="modal-close" id="cbClose" aria-label="Close">×</button>
       <span class="eyebrow"><i></i>Booking</span>
       <h2>${esc(it.title)}</h2>
-      <p class="modal-intro">Reserve this item for 24 hours and pay before the timer ends.</p>
+      <p class="modal-intro">Reserve this item for 24 hours and pay before the timer ends. ${buyerPolicyCopy()}</p>
       <div class="commission-preview">
         <h4>💰 You will pay</h4>
         <dl>
           <dt>Price tag</dt><dd>${naira(it.price)}</dd>
-          <dt>Commission (${it.commissionRate}%)</dt><dd>${naira(it.commission)}</dd>
+          <dt>Buyer commission (${it.buyerCommissionRate ?? 0}%)</dt><dd>${naira(it.buyerCommission ?? it.commission)}</dd>
           <div class="grand"><dt>Total</dt><dd>${naira(it.total)}</dd></div>
         </dl>
       </div>
@@ -961,7 +1497,7 @@ function editPrice(it) {
       <button class="modal-close" id="epClose" aria-label="Close">×</button>
       <span class="eyebrow"><i></i>Edit listing</span>
       <h2>Update your price</h2>
-      <p class="modal-intro">A new commission is calculated automatically at the current rate.</p>
+      <p class="modal-intro">The first 3 qualifying purchases have 0% buyer commission; purchase 4 onward is 1%. Sellers pay a fixed 2.5% commission.</p>
       <div class="form-field">
         <label for="epPrice">Price (₦)</label>
         <input id="epPrice" type="number" min="100" step="50" value="${it.price}">
@@ -995,7 +1531,7 @@ async function viewSell() {
     <div class="page-intro">
       <span class="eyebrow"><i></i>Sell an item</span>
       <h1>List your fairly-used item</h1>
-      <p>Add clear photos and an honest price. Buyers see the full cost — price plus commission — upfront.</p>
+      <p>Add clear photos and an honest price. The first three qualifying purchases have 0% buyer commission; later purchases carry 1%. Sellers pay a fixed 2.5% commission and see the exact payout preview before publishing.</p>
     </div>
     <form class="form-card" id="sellForm" novalidate>
       <div class="form-field">
@@ -1053,8 +1589,29 @@ async function viewSell() {
           <select id="sfCond">${condOpts}</select>
         </div>
         <div class="form-field">
+          <label for="sfType">Listing type</label>
+          <select id="sfType"><option value="sale">For sale</option><option value="deal">Campus Deal</option><option value="clearance">Hostel Clearance Sale</option><option value="free">Free Corner giveaway</option></select>
+        </div>
+        <div class="form-field" id="sfPriceField">
           <label for="sfPrice">Price tag (₦)</label>
           <div class="price-input"><span>₦</span><input id="sfPrice" type="number" min="100" step="50" placeholder="15000" required></div>
+        </div>
+        <div class="form-field" id="sfOriginalField" style="display:none">
+          <label for="sfOriginalPrice">Original price (optional)</label>
+          <div class="price-input"><span>₦</span><input id="sfOriginalPrice" type="number" min="100" step="50" placeholder="20000"></div>
+        </div>
+        <div class="form-field" id="sfNegotiableField">
+          <label for="sfNegotiable">Price options</label>
+          <label class="checkbox-line"><input id="sfNegotiable" type="checkbox"> Price is negotiable</label>
+        </div>
+        <div class="form-field"><label for="sfState">State</label><select id="sfState"><option value="">Choose state</option>${stateOpts(me.state || '', false)}</select></div>
+        <div class="form-field"><label for="sfInstitution">Institution</label><select id="sfInstitution"><option value="">Choose institution</option>${institutionOpts(me.institution || '', false, me.state || '')}</select></div>
+        <div class="form-field full-field" id="sfInstitutionOtherWrap" style="display:${me.institution && !(directory.institutions || []).some(x => x.name === me.institution) ? '' : 'none'}"><label for="sfInstitutionOther">Institution name</label><input id="sfInstitutionOther" maxlength="160" value="${esc(me.institution && !(directory.institutions || []).some(x => x.name === me.institution) ? me.institution : '')}" placeholder="Enter recognised tertiary institution"></div>
+        <div class="form-field"><label for="sfCampus">Campus</label><select id="sfCampus"><option value="">Choose campus</option>${campusOpts(me.campus || '', me.institution || '', false)}</select></div>
+        <div class="form-field full-field">
+          <label for="sfLocation">Public collection / meetup location</label>
+          <input id="sfLocation" type="text" maxlength="200" value="${esc(me.preferredLocation || '')}" placeholder="e.g. COOU ICT gate, faculty car park, school gate">
+          <small>Use a public campus landmark only — never a house, hostel room, flat or precise home address.</small>
         </div>
         <div class="form-field">
           <label for="sfPhone">Phone / WhatsApp (optional)</label>
@@ -1194,34 +1751,49 @@ async function viewSell() {
     }
   };
 
+  const typeSelect = $('#sfType');
+  const priceField = $('#sfPriceField');
+  const negotiableField = $('#sfNegotiableField');
+  function toggleListingType() {
+    const free = typeSelect.value === 'free';
+    const special = typeSelect.value === 'deal' || typeSelect.value === 'clearance';
+    priceField.style.display = free ? 'none' : '';
+    negotiableField.style.display = free ? 'none' : '';
+    $('#sfOriginalField').style.display = special ? '' : 'none';
+    $('#sfPrice').required = !free;
+    renderPreview();
+  }
+  typeSelect.onchange = toggleListingType;
+  bindLocationFields('sf');
   function renderPreview() {
-    const price = Number($('#sfPrice').value) || 0;
-    const buyerFee = Math.round(price * 0.05); // 5% buyer commission
-    const sellerFee = Math.round(price * 0.05); // 5% seller commission
-    const buyerPays = price + buyerFee;
+    const free = typeSelect.value === 'free';
+    const price = free ? 0 : Number($('#sfPrice').value) || 0;
+    const sellerFee = Math.round(price * sellerRate() / 100);
+    const firstThreePays = price;
+    const laterBuyerFee = Math.round(price * buyerAfterRate() / 100);
+    const laterPays = price + laterBuyerFee;
     const sellerReceives = price - sellerFee;
+    if (free) {
+      $('#sellPreview').innerHTML = '<h4>🎁 Free Corner</h4><p>There is no listing fee, buyer commission or seller commission. The recipient and giver agree collection safely in a public campus place.</p>';
+      return;
+    }
     $('#sellPreview').innerHTML = price >= 100 ? `
-      <h4>💰 Transaction breakdown (5% buyer / 5% seller)</h4>
-      <dl>
-        <dt>Your price tag</dt><dd>${naira(price)}</dd>
-        <dt>Buyer commission (5%)</dt><dd>${naira(buyerFee)}</dd>
-        <div class="grand"><dt>Buyer pays</dt><dd>${naira(buyerPays)}</dd></div>
-        <dt>Seller commission (5%)</dt><dd>−${naira(sellerFee)}</dd>
-        <div class="grand"><dt>You receive</dt><dd>${naira(sellerReceives)}</dd></div>
-      </dl>` : `
-      <h4>💰 Transaction breakdown (5% buyer / 5% seller)</h4>
-      <dl><dt>Your price tag</dt><dd>—</dd><dt>Buyer commission (5%)</dt><dd>—</dd><div class="grand"><dt>Buyer pays</dt><dd>Enter a price to preview</dd></div></dl>`;
+      <h4>💰 Transaction breakdown (buyer tier / ${sellerRate()}% seller)</h4>
+      <dl><dt>Your price tag</dt><dd>${naira(price)}</dd><dt>First 3 buyer purchases</dt><dd>${naira(firstThreePays)} · 0% fee</dd><dt>Purchase 4 onward</dt><dd>${naira(laterPays)} · ${buyerAfterRate()}% fee</dd><dt>Seller commission (${sellerRate()}%)</dt><dd>−${naira(sellerFee)}</dd><div class="grand"><dt>You receive after confirmation</dt><dd>${naira(sellerReceives)}</dd></div></dl>` : `
+      <h4>💰 Transaction breakdown (first 3 free / ${sellerRate()}% seller)</h4>
+      <dl><dt>Your price tag</dt><dd>—</dd><dt>Buyer tiers</dt><dd>0% for first 3 · ${buyerAfterRate()}% after</dd><dt>Seller commission</dt><dd>Enter a price to preview</dd></dl>`;
   }
   $('#sfPrice').oninput = renderPreview;
-  renderPreview();
+  toggleListingType();
 
   $('#sellForm').onsubmit = async e => {
     e.preventDefault();
     const title = $('#sfTitle').value.trim();
-    const price = Number($('#sfPrice').value);
+    const listingType = $('#sfType').value;
+    const price = listingType === 'free' ? 0 : Number($('#sfPrice').value);
     if (title.length < 3) return toast('Give your item a clear title.', true);
     if (!photos.length) return toast('Add at least one photo — listings with photos sell faster.', true);
-    if (!(price >= 100)) return toast('Enter a price of at least ₦100.', true);
+    if (listingType !== 'free' && !(price >= 100)) return toast('Enter a price of at least ₦100.', true);
     const btn = $('#sellSubmit');
     btn.disabled = true; btn.textContent = 'Publishing…';
     try {
@@ -1239,20 +1811,33 @@ async function viewSell() {
       const d = await api('/api/items', {
         method: 'POST',
         body: {
-          title, price,
+          title, price, listingType, originalPrice: $('#sfOriginalPrice').value ? Number($('#sfOriginalPrice').value) : null,
           category: $('#sfCat').value,
           condition: $('#sfCond').value,
+          state: $('#sfState').value,
+          institution: selectedInstitution('sf'),
+          campus: $('#sfCampus').value,
+          collectionLocation: $('#sfLocation').value.trim(),
+          negotiable: $('#sfNegotiable').checked,
           description: $('#sfDesc').value.trim(),
-          paymentNote: $('#sfPay').value.trim(),
+          paymentNote: listingType === 'sale' ? $('#sfPay').value.trim() : '',
           photos: uploadPhotos,
           videoUrl: video || null
         }
       });
+      const publishedItem = { ...(d.item || {}), title, price, listingType, category: $('#sfCat').value, condition: $('#sfCond').value, state: $('#sfState').value, institution: selectedInstitution('sf'), campus: $('#sfCampus').value, photos: (d.item && d.item.photos && d.item.photos.length) ? d.item.photos : uploadPhotos };
       toast('Listing published! 🎉');
-      nav('item', d.item.id);
+      nav('item', publishedItem.id);
+      setTimeout(() => openPosterStudio(publishedItem), 350);
     } catch (err) {
-      toast(err.message, true);
       btn.disabled = false; btn.textContent = 'Post my listing';
+      if (err.status === 401) {
+        me = null; isAdmin = false; setClientSessionToken(''); renderNav();
+        toast('Your sign-in session was not accepted. Please sign in again, then retry posting.', true);
+        openAuth('signin');
+      } else {
+        toast(err.message, true);
+      }
     }
   };
 }
@@ -1332,21 +1917,25 @@ async function viewMyListings() {
         <img class="order-thumb" src="${it.photos[0] || 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2296%22 height=%2276%22%3E%3Crect width=%2296%22 height=%2276%22 fill=%22%23eef1ec%22/%3E%3C/svg%3E'}" alt="">
         <div class="order-copy">
           <h3>${esc(it.title)}</h3>
-          <p>${naira(it.price)} + ${naira(it.commission)} commission (${it.commissionRate}%) · ${timeAgo(it.createdAt)}</p>
+          <p>${naira(it.price)} · buyer policy: first 3 free, then 1% · seller fee ${it.sellerCommissionRate ?? sellerRate()}% · ${timeAgo(it.createdAt)}</p>
           <div class="order-breakdown">
             <span class="condition-badge" data-condition="${esc(it.condition)}">${esc(it.condition)}</span>
             <span class="status-badge ${it.status === 'sold' ? 'status-completed' : it.status === 'booked' ? 'status-active' : 'status-accepted'}"><i></i>${it.status === 'sold' ? 'Sold ✓' : it.status === 'booked' ? 'Booked ⏳' : 'Available'}</span>
-            ${it.status === 'booked' && it.bookedExpiresAt ? `<span>⏳ ${fmtRemaining(it.bookedExpiresAt - Date.now())} to payment</span>` : ''}
+            ${it.status === 'booked' && it.bookedExpiresAt ? `<span>⏳ ${fmtRemaining(remainingUntil(it.bookedExpiresAt))} to payment</span>` : ''}
             <button class="text-button" data-item="${esc(it.id)}" style="margin-left:6px">View page</button>
           </div>
         </div>
         <div class="order-side">
+          <button class="button button-accent button-small" data-poster="${esc(it.id)}">🎨 Poster</button>
+          <button class="button button-quiet button-small" data-share-listing="${esc(it.id)}">📤 Share</button>
           <button class="button button-quiet button-small" data-edit="${esc(it.id)}" data-price="${it.price}">Edit price</button>
           <button class="button button-quiet button-small" data-toggle="${esc(it.id)}" data-status="${it.status}">${it.status === 'sold' ? 'Mark available' : 'Mark sold'}</button>
           <button class="button button-danger button-small" data-delete="${esc(it.id)}">Delete</button>
         </div>
       </div>`).join('') : emptyState('📦', 'You have no listings yet', 'When you list an item, it appears here so you can manage it.', 'Sell your first item', 'sell')}
   </div>`;
+  $$('[data-poster]').forEach(b => b.onclick = () => { const item = d.items.find(x => x.id === b.dataset.poster); if (item) openPosterStudio(item); });
+  $$('[data-share-listing]').forEach(b => b.onclick = () => { const item = d.items.find(x => x.id === b.dataset.shareListing); if (item) shareListing(item); });
   $$('[data-edit]').forEach(b => b.onclick = () => editPrice({ id: b.dataset.edit, price: Number(b.dataset.price) }));
   $$('[data-toggle]').forEach(b => b.onclick = async () => {
     try {
@@ -1373,6 +1962,15 @@ function deliveryFormHtml(b) {
   return `<form id="ddForm-${esc(b.id)}" style="margin-top:8px"><div class="form-field" style="margin-bottom:6px"><label>Your phone / WhatsApp</label><input id="ddPhone-${esc(b.id)}" type="text" maxlength="25" placeholder="080…" required></div><div class="form-field" style="margin-bottom:6px"><label>Agreed delivery time</label><input id="ddTime-${esc(b.id)}" type="text" maxlength="80" placeholder="e.g. Tomorrow 4pm, Hostel B gate" required></div><div class="form-field" style="margin-bottom:8px"><label>Delivery location / meetup point</label><input id="ddLoc-${esc(b.id)}" type="text" maxlength="200" placeholder="e.g. Faculty car park, near security post" required></div><button class="button button-primary button-small" type="button" data-ddsubmit="${esc(b.id)}">📋 Send delivery details to buyer</button></form>`;
 }
 
+function reviewBooking(bookingId, title) {
+  const root = $('#modalRoot');
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><button class="modal-close" id="rvClose" aria-label="Close">×</button><span class="eyebrow"><i></i>Completed transaction</span><h2>Rate “${esc(title)}”</h2><p class="modal-intro">Ratings are available only after the buyer confirms receipt and are tied to this completed booking.</p><div class="form-grid"><div class="form-field"><label for="rvOverall">Overall (1–5)</label><input id="rvOverall" type="number" min="1" max="5" value="5"></div><div class="form-field"><label for="rvAccuracy">Listing accuracy</label><input id="rvAccuracy" type="number" min="1" max="5" value="5"></div><div class="form-field"><label for="rvCommunication">Communication</label><input id="rvCommunication" type="number" min="1" max="5" value="5"></div><div class="form-field"><label for="rvCondition">Condition</label><input id="rvCondition" type="number" min="1" max="5" value="5"></div><div class="form-field full-field"><label for="rvComment">Comment (optional)</label><textarea id="rvComment" maxlength="800"></textarea></div></div><button class="button button-primary button-wide" id="rvSubmit">Submit review</button></div></div>`;
+  document.body.classList.add('modal-open');
+  const close = () => { root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+  $('#rvClose').onclick = close;
+  $('#rvSubmit').onclick = async () => { try { await api('/api/reviews', { method: 'POST', body: { bookingId, overall: $('#rvOverall').value, accuracy: $('#rvAccuracy').value, communication: $('#rvCommunication').value, conditionRating: $('#rvCondition').value, comment: $('#rvComment').value.trim() } }); close(); toast('Review submitted. Thank you.'); viewBookings(); } catch (e) { toast(e.message, true); } };
+}
+
 /* ---------------- view: bookings ---------------- */
 async function viewBookings() {
   const [d, fc] = await Promise.all([
@@ -1394,7 +1992,8 @@ async function viewBookings() {
         <h3>${esc(b.itemTitle)}</h3>
         <p>${side === 'buyer' ? 'From ' + esc(b.seller ? b.seller.name : 'seller') : 'Booked by ' + esc(b.buyer ? b.buyer.name : 'buyer')} · ${timeAgo(b.createdAt)}</p>
         <div class="order-breakdown">
-          <span>Price ${naira(b.price)}</span><span>Fee ${naira(b.commission)}</span><span>Total ${naira(b.total)}</span>
+          <span>Price ${naira(b.price)}</span><span>Buyer fee ${naira(b.commission)}</span><span>Seller fee ${naira(b.sellerCommission)}</span><span>Total ${naira(b.total)}</span>
+          ${side === 'buyer' && b.buyerPurchaseNumber ? `<span>Purchase #${b.buyerPurchaseNumber}</span>` : ''}
           ${b.status === 'active' ? `<span>⏳ ${fmtRemaining(b.remaining)} to pay</span>` : ''}
           ${(b.status === 'paid' || b.status === 'delivered') ? `<span>🔒 escrow</span>` : ''}
           ${kase ? `<span class="vicx-flag ${kase.status === 'confirmed' ? 'danger' : 'warn'}">${caseLabels[kase.status] || esc(kase.status)}</span>` : ''}
@@ -1419,6 +2018,7 @@ async function viewBookings() {
           <button class="button button-primary button-small" data-bk="delivered" data-id="${esc(b.id)}">📦 Mark delivered</button>` : ''}
         ${side === 'seller' && b.status === 'active' ? `
           <button class="button button-danger button-small" data-bk="decline" data-id="${esc(b.id)}">Decline</button>` : ''}
+        ${side === 'buyer' && ['released', 'confirmed'].includes(b.status) ? `<button class="button button-quiet button-small" data-review-booking="${esc(b.id)}" data-review-title="${esc(b.itemTitle)}">⭐ Review seller</button>` : ''}
       </div>
     </div>`;
   };
@@ -1471,6 +2071,7 @@ async function viewBookings() {
     } catch (e) { b.disabled = false; b.textContent = '💳 Pay securely'; toast(e.message, true); }
   });
   $$('[data-release2]').forEach(b => b.onclick = () => confirmRelease({ release: b.dataset.release2, price: b.dataset.price, fee: b.dataset.fee, seller: b.dataset.seller, sellerFee: b.dataset.sellerFee, total: b.dataset.total }, b.dataset.title));
+  $$('[data-review-booking]').forEach(b => b.onclick = () => reviewBooking(b.dataset.reviewBooking, b.dataset.reviewTitle));
   $$('[data-report]').forEach(b => b.onclick = () => confirmReport(b.dataset.report, b.dataset.itemtitle));
   $$('[data-msgto]').forEach(b => b.onclick = () => nav('messages', b.dataset.msgto, 'item=' + b.dataset.msgitem));
 }
@@ -1638,6 +2239,68 @@ async function viewWallet() {
   };
 }
 
+/* ---------------- Free Corner ---------------- */
+function expressFreeInterest(it) {
+  if (!me) return openAuth('signin');
+  const root = $('#modalRoot');
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><button class="modal-close" id="fiClose" aria-label="Close">×</button><span class="eyebrow"><i></i>Free Corner</span><h2>Express interest</h2><p class="modal-intro">Tell the giver why this item would help. Do not share a home address.</p><div class="form-field"><label for="fiMessage">Message (optional)</label><textarea id="fiMessage" maxlength="500" placeholder="e.g. I can collect at the faculty car park after lectures."></textarea></div><button class="button button-primary button-wide" id="fiSubmit">Send interest</button></div></div>`;
+  document.body.classList.add('modal-open');
+  const close = () => { root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+  $('#fiClose').onclick = close;
+  $('#fiSubmit').onclick = async () => { const btn = $('#fiSubmit'); btn.disabled = true; try { await api('/api/free-interests', { method: 'POST', body: { itemId: it.id, message: $('#fiMessage').value.trim() } }); close(); toast('Interest sent to the giver. 🎁'); route(); } catch (e) { btn.disabled = false; toast(e.message, true); } };
+}
+async function viewFreeCorner() {
+  const q = new URLSearchParams({ search: '', state: 'All', institution: 'All' });
+  const d = await api('/api/free-corner?' + q.toString());
+  $('#screen').innerHTML = `<div class="page-shell"><div class="page-intro" style="display:flex;justify-content:space-between;align-items:end;gap:16px;flex-wrap:wrap"><div><span class="eyebrow"><i></i>Give, receive, re-use</span><h1>Free Corner</h1><p>Usable items given away by students. No listing fee, no buyer commission and no seller commission. Agree collection at a safe public campus location.</p></div>${me ? '<button class="button button-primary" data-nav="sell">＋ Give an item</button>' : '<button class="button button-primary" id="freeJoin">Join to express interest</button>'}</div><div class="notice-card" style="margin-bottom:20px"><strong>Safety first</strong><p>Only share broad campus locations. The giver chooses a recipient through the interest workflow; never publish a room number or residential address.</p></div><div class="item-grid" id="freeGrid">${d.items.map(itemCardHtml).join('') || emptyState('🎁', 'No giveaways yet', 'When a student lists a Free Corner item, it will appear here.')}</div></div>`;
+  const join = $('#freeJoin'); if (join) join.onclick = () => openAuth('signup');
+  bindCards();
+}
+
+/* ---------------- I Need It ---------------- */
+function respondToNeed(request) {
+  if (!me) return openAuth('signin');
+  const root = $('#modalRoot');
+  root.innerHTML = `<div class="modal-backdrop"><div class="modal" role="dialog" aria-modal="true"><button class="modal-close" id="nrClose" aria-label="Close">×</button><span class="eyebrow"><i></i>I Need It</span><h2>Respond to this request</h2><p class="modal-intro">${esc(request.title)} · budget up to ${naira(request.maxBudget)}</p><div class="form-field"><label for="nrMessage">Your response</label><textarea id="nrMessage" maxlength="600" placeholder="Describe what you have and suggest a safe public campus meetup."></textarea></div><button class="button button-primary button-wide" id="nrSubmit">Send response</button></div></div>`;
+  document.body.classList.add('modal-open');
+  const close = () => { root.innerHTML = ''; document.body.classList.remove('modal-open'); };
+  $('#nrClose').onclick = close;
+  $('#nrSubmit').onclick = async () => { const btn = $('#nrSubmit'); btn.disabled = true; try { await api('/api/need-requests/' + request.id + '/responses', { method: 'POST', body: { message: $('#nrMessage').value.trim() } }); close(); toast('Response sent. The requester has been notified.'); } catch (e) { btn.disabled = false; toast(e.message, true); } };
+}
+async function viewNeedIt() {
+  const d = await api('/api/need-requests');
+  const own = me ? await api('/api/need-requests?mine=1').catch(() => ({ requests: [] })) : { requests: [] };
+  const requestCard = r => `<div class="request-card"><div><span class="condition-badge">${esc(r.institution || r.state || 'Nationwide')}</span><h3>${esc(r.title)}</h3><p>${esc(r.description || 'No extra details.')}</p><div class="item-meta"><span class="meta-chip">Budget up to ${naira(r.maxBudget)}</span>${r.campus ? `<span class="meta-chip">📍 ${esc(r.campus)}</span>` : ''}${r.preferredLocation ? `<span class="meta-chip">Meetup: ${esc(r.preferredLocation)}</span>` : ''}<span class="meta-chip">Expires ${new Date(r.expiresAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span></div><small style="color:var(--muted)">Requested by ${esc(r.requester?.name || 'student')} · ${timeAgo(r.createdAt)}</small></div>${me && r.requesterId !== me.id ? '<button class="button button-primary button-small" data-need-response="' + esc(r.id) + '">I can help</button>' : ''}</div>`;
+  $('#screen').innerHTML = `<div class="page-shell"><div class="page-intro"><span class="eyebrow"><i></i>Wanted on campus</span><h1>I Need It</h1><p>Post a request with a budget and broad location. Sellers can respond; use messages and escrow for any eventual sale.</p></div>${me ? `<form class="form-card" id="needForm" style="max-width:none;margin-bottom:26px"><div class="form-grid"><div class="form-field"><label for="needTitle">What do you need?</label><input id="needTitle" maxlength="100" placeholder="e.g. 200L engineering textbook" required></div><div class="form-field"><label for="needBudget">Maximum budget (₦)</label><input id="needBudget" type="number" min="0" step="50" placeholder="15000" required></div><div class="form-field full-field"><label for="needDesc">Details</label><textarea id="needDesc" maxlength="800" placeholder="Mention preferred condition, edition, size or other useful details."></textarea></div>${locationFields('need', {}, true)}<div class="form-actions full-field"><button class="button button-primary" type="submit">Post I Need It request</button></div></div></form>` : `<div class="notice-card" style="margin-bottom:22px"><strong>Want to request something?</strong><p>Create a free account to post a budgeted request and receive seller responses.</p><button class="button button-primary" id="needJoin">Join the market</button></div>`}<div class="section-heading"><div><span class="eyebrow"><i></i>Open requests</span><h2>Students looking for items</h2></div></div><div class="request-list">${d.requests.map(requestCard).join('') || emptyState('🔎', 'No open requests yet', 'Post the first request and help another student find what they need.')}</div>${own.requests.length ? `<div class="section-heading" style="margin-top:32px"><div><span class="eyebrow"><i></i>Your posts</span><h2>My I Need It requests</h2></div></div><div class="request-list">${own.requests.map(requestCard).join('')}</div>` : ''}</div>`;
+  const join = $('#needJoin'); if (join) join.onclick = () => openAuth('signup');
+  if (me) {
+    bindLocationFields('need');
+    $('#needForm').onsubmit = async e => { e.preventDefault(); try { await api('/api/need-requests', { method: 'POST', body: { title: $('#needTitle').value.trim(), maxBudget: Number($('#needBudget').value), description: $('#needDesc').value.trim(), state: $('#needState').value, institution: selectedInstitution('need'), campus: $('#needCampus').value, preferredLocation: $('#needLocation').value.trim() } }); toast('Request posted. Sellers can now respond.'); route(); } catch (err) { if (err.status === 401) { me = null; isAdmin = false; renderNav(); toast('Please sign in to post an I Need It request.', true); openAuth('signin'); } else toast(err.message, true); } };
+  }
+  $$('[data-need-response]').forEach(b => { const r = d.requests.find(x => x.id === b.dataset.needResponse); b.onclick = () => respondToNeed(r); });
+}
+
+/* ---------------- CRI Campus Rewards ---------------- */
+async function viewRewards() {
+  const d = await api('/api/rewards');
+  const code = d.referralCode || 'Your code appears after registration';
+  const shareText = `Join me on CRI Campus Thrift Hub, the nationwide Nigerian student marketplace. Use my referral code ${code}.`;
+  $('#screen').innerHTML = `<div class="page-shell"><div class="page-intro"><span class="eyebrow"><i></i>CRI Campus Rewards</span><h1>Earn points for useful growth</h1><p>Share the hub with classmates, keep activity honest and redeem administrator-configured rewards. Referral and redemption events are recorded for fraud prevention.</p></div><div class="rewards-hero"><div><span class="eyebrow"><i></i>Your points</span><div class="rewards-points">${Number(d.pointsBalance || 0).toLocaleString()}</div><p>Points balance</p></div><div class="referral-code"><small>Your referral code</small><b>${esc(code)}</b><button class="button button-quiet button-small" id="copyReferral">Copy / share</button></div></div><div class="share-row"><button class="button button-primary" id="shareWhatsApp">WhatsApp</button><button class="button button-quiet" id="shareTelegram">Telegram</button><button class="button button-quiet" id="shareFacebook">Facebook</button></div><div class="section-heading" style="margin-top:30px"><div><span class="eyebrow"><i></i>Redeem</span><h2>Reward catalogue</h2><p>Rewards are fulfilled by CRI after administrator review.</p></div></div><div class="reward-grid">${(d.catalog || []).map(r => `<div class="reward-card"><span class="stat-icon">⭐</span><h3>${esc(r.name)}</h3><p>${esc(r.description)}</p><b>${Number(r.pointsCost).toLocaleString()} points</b><button class="button button-primary button-small" data-redeem="${esc(r.id)}" ${Number(d.pointsBalance || 0) < Number(r.pointsCost) ? 'disabled' : ''}>Redeem</button></div>`).join('') || emptyState('⭐', 'No rewards configured', 'An administrator can add rewards to the catalogue.')}</div><div class="section-heading" style="margin-top:30px"><div><span class="eyebrow"><i></i>History</span><h2>Points ledger</h2></div></div>${(d.ledger || []).length ? `<table class="admin-table"><thead><tr><th>When</th><th>Activity</th><th>Points</th></tr></thead><tbody>${d.ledger.map(x => `<tr><td>${timeAgo(x.createdAt)}</td><td>${esc(x.note || x.type)}</td><td style="font-weight:800;color:${x.points >= 0 ? '#2f7a45' : '#a84436'}">${x.points >= 0 ? '+' : ''}${x.points}</td></tr>`).join('')}</tbody></table>` : emptyState('🧾', 'No points activity yet', 'Invite classmates or complete eligible activity to begin building a ledger.')}</div>`;
+  $('#copyReferral').onclick = () => shareUrl(shareText, location.origin + '/#/?ref=' + encodeURIComponent(code));
+  $('#shareWhatsApp').onclick = () => window.open('https://wa.me/?text=' + encodeURIComponent(shareText + ' ' + location.origin + '/#/?ref=' + encodeURIComponent(code)), '_blank', 'noopener');
+  $('#shareTelegram').onclick = () => window.open('https://t.me/share/url?url=' + encodeURIComponent(location.origin + '/#/?ref=' + encodeURIComponent(code)) + '&text=' + encodeURIComponent(shareText), '_blank', 'noopener');
+  $('#shareFacebook').onclick = () => window.open('https://www.facebook.com/sharer/sharer.php?u=' + encodeURIComponent(location.origin + '/#/?ref=' + encodeURIComponent(code)), '_blank', 'noopener');
+  $$('[data-redeem]').forEach(b => b.onclick = async () => { if (!confirm('Redeem this reward? Points will be reserved and the request will go to the CRI administrator.')) return; try { const r = await api('/api/rewards/redeem', { method: 'POST', body: { rewardId: b.dataset.redeem } }); toast('Redemption submitted. Remaining points: ' + r.pointsBalance); viewRewards(); } catch (e) { toast(e.message, true); } });
+}
+
+/* ---------------- Campus ambassadors ---------------- */
+async function viewAmbassador() {
+  const d = await api('/api/ambassador');
+  const a = d.ambassador;
+  $('#screen').innerHTML = `<div class="page-shell"><div class="page-intro"><span class="eyebrow"><i></i>Campus leadership</span><h1>Campus ambassador</h1><p>Apply to represent CRI Campus Thrift Hub at your institution. Applications, referrals, targets and rewards are reviewed by CRI administrators.</p></div>${a ? `<div class="ambassador-card"><div><span class="eyebrow"><i></i>${esc(a.status)}</span><h2>${esc(a.institution)}</h2><p>${esc(a.campus)} · Ambassador code <b>${esc(a.code)}</b></p><p>${esc(a.notes || 'No administrator note yet.')}</p></div><div class="rewards-points">${d.events.length}<small>tracked referral events</small></div></div><div class="notice-card" style="margin-top:18px"><strong>What happens next?</strong><p>An administrator can activate, suspend or set a monthly target for your campus role. Never promise rewards outside the configured CRI catalogue.</p></div><table class="admin-table" style="margin-top:20px"><thead><tr><th>Event</th><th>Points</th><th>When</th></tr></thead><tbody>${d.events.map(e => `<tr><td>${esc(e.event)}</td><td>${e.points}</td><td>${timeAgo(e.createdAt)}</td></tr>`).join('') || '<tr><td colspan="3">No tracked events yet.</td></tr>'}</tbody></table>` : `<form class="form-card" id="ambassadorForm" style="max-width:none"><div class="form-grid"><div class="form-field"><label for="ambInstitution">Institution</label><select id="ambInstitution"><option value="">Choose institution</option>${institutionOpts(me.institution || '', false, me.state || '')}</select></div><div class="form-field full-field" id="ambInstitutionOtherWrap" style="display:${me.institution && !(directory.institutions || []).some(x => x.name === me.institution) ? '' : 'none'}"><label for="ambInstitutionOther">Institution name</label><input id="ambInstitutionOther" maxlength="160" value="${esc(me.institution && !(directory.institutions || []).some(x => x.name === me.institution) ? me.institution : '')}" placeholder="Enter recognised tertiary institution"></div><div class="form-field"><label for="ambCampus">Campus</label><select id="ambCampus"><option value="">Choose campus</option>${campusOpts(me.campus || '', me.institution || '', false)}</select></div><div class="form-field full-field"><label for="ambNotes">Why would you be a good ambassador?</label><textarea id="ambNotes" maxlength="500" placeholder="Tell CRI about your campus reach and interests."></textarea></div><div class="form-actions full-field"><button class="button button-primary" type="submit">Submit application</button></div></div></form>`}</div>`;
+  if (!a) { const inst = $('#ambInstitution'); const campus = $('#ambCampus'); inst.onchange = () => { campus.innerHTML = '<option value="">Choose campus</option>' + campusOpts('', inst.value, false); const other = $('#ambInstitutionOtherWrap'); if (other) other.style.display = inst.value === '__other__' ? '' : 'none'; }; $('#ambassadorForm').onsubmit = async e => { e.preventDefault(); try { await api('/api/ambassador', { method: 'POST', body: { institution: selectedInstitution('amb'), campus: campus.value, notes: $('#ambNotes').value.trim() } }); toast('Ambassador application submitted.'); viewAmbassador(); } catch (err) { toast(err.message, true); } }; }
+}
+
 /* ---------------- view: account ---------------- */
 async function viewAccount() {
   const d = await api('/api/items?mine=1&includeSold=1');
@@ -1645,6 +2308,8 @@ async function viewAccount() {
   const sold = items.filter(i => i.status === 'sold').length;
   const orders = await api('/api/bookings').catch(() => ({ bookings: [] }));
   const bought = orders.bookings.filter(b => b.buyerId === me.id && b.status === 'confirmed').length;
+  const np = clientNotificationPreferences();
+  const browserPermission = typeof Notification === 'undefined' ? 'not supported' : Notification.permission;
   $('#screen').innerHTML = `
   <div class="page-shell">
     <div class="profile-hero">
@@ -1660,6 +2325,7 @@ async function viewAccount() {
         <div class="profile-stat"><b>${bought}</b><span>bought</span></div>
       </div>
     </div>
+    <div class="account-shortcuts"><button class="button button-quiet" data-nav="rewards">⭐ Campus Rewards · ${Number(me.pointsBalance || 0)} points</button><button class="button button-accent" id="accountInvite">🤝 Invite someone to join</button><button class="button button-quiet" id="ambassadorLink">🎓 Apply as campus ambassador</button></div>
     <div class="accordion">
       <details open>
         <summary>✏️ Edit profile</summary>
@@ -1674,6 +2340,11 @@ async function viewAccount() {
                 <label for="pfPhone">Phone / WhatsApp</label>
                 <input id="pfPhone" type="text" maxlength="25" value="${esc(me.phone || '')}" placeholder="080…">
               </div>
+              <div class="form-field"><label for="pfState">State</label><select id="pfState"><option value="">Choose state</option>${stateOpts(me.state || '', false)}</select></div>
+              <div class="form-field"><label for="pfInstitution">Institution</label><select id="pfInstitution"><option value="">Choose institution</option>${institutionOpts(me.institution || '', false, me.state || '')}</select></div>
+              <div class="form-field full-field" id="pfInstitutionOtherWrap" style="display:${me.institution && !(directory.institutions || []).some(x => x.name === me.institution) ? '' : 'none'}"><label for="pfInstitutionOther">Institution name</label><input id="pfInstitutionOther" maxlength="160" value="${esc(me.institution && !(directory.institutions || []).some(x => x.name === me.institution) ? me.institution : '')}" placeholder="Enter recognised tertiary institution"></div>
+              <div class="form-field"><label for="pfCampus">Campus</label><select id="pfCampus"><option value="">Choose campus</option>${campusOpts(me.campus || '', me.institution || '', false)}</select></div>
+              <div class="form-field full-field"><label for="pfLocation">Preferred public meetup location</label><input id="pfLocation" maxlength="200" value="${esc(me.preferredLocation || '')}" placeholder="e.g. faculty car park, school gate"><small>Broad campus landmark only; never a precise residential address.</small></div>
               <div class="form-field full-field">
                 <label for="pfBio">Short bio</label>
                 <textarea id="pfBio" maxlength="300" placeholder="e.g. 300L Engineering. I sell textbooks and gadgets.">${esc(me.bio || '')}</textarea>
@@ -1708,6 +2379,24 @@ async function viewAccount() {
         </div>
       </details>
       <details>
+        <summary>🔔 Notification preferences</summary>
+        <div class="accordion-body">
+          <p class="muted" style="margin:0 0 13px">CRI groups nearby listing alerts and limits browser summaries to one quiet reminder every five minutes. Booking, payment and message updates stay in your notification centre unless you turn a category off.</p>
+          <form id="notificationPrefsForm" class="notification-preferences-form">
+            <label class="checkbox-line"><input type="checkbox" id="npMessages" ${np.messages ? 'checked' : ''}> <span><b>Messages</b><small>When someone sends you a message.</small></span></label>
+            <label class="checkbox-line"><input type="checkbox" id="npTransactions" ${np.transactions ? 'checked' : ''}> <span><b>Bookings and payments</b><small>Bookings, escrow, delivery, payouts and refunds.</small></span></label>
+            <label class="checkbox-line"><input type="checkbox" id="npOffers" ${np.offers ? 'checked' : ''}> <span><b>Offers</b><small>Offers and negotiations on your listings.</small></span></label>
+            <label class="checkbox-line"><input type="checkbox" id="npNewItems" ${np.newItems ? 'checked' : ''}> <span><b>Nearby new items</b><small>Only matching your state, institution or campus; repeated uploads are grouped.</small></span></label>
+            <label class="checkbox-line"><input type="checkbox" id="npFreeCorner" ${np.freeCorner ? 'checked' : ''}> <span><b>Free Corner</b><small>Giveaway interest and collection updates.</small></span></label>
+            <label class="checkbox-line"><input type="checkbox" id="npNeeds" ${np.needs ? 'checked' : ''}> <span><b>I Need It</b><small>Responses to requests you make or answer.</small></span></label>
+            <label class="checkbox-line"><input type="checkbox" id="npRewards" ${np.rewards ? 'checked' : ''}> <span><b>Rewards and community</b><small>Referral, reviews and ambassador updates.</small></span></label>
+            <div class="notification-quiet-row"><label for="npQuietStart">Quiet browser hours</label><input id="npQuietStart" type="time" value="${esc(np.quietStart)}"><span>to</span><input id="npQuietEnd" type="time" value="${esc(np.quietEnd)}"></div>
+            <label class="checkbox-line"><input type="checkbox" id="npBrowser" ${np.browser ? 'checked' : ''}> <span><b>Quiet browser summaries</b><small>Optional; only while CRI is open or installed, and never during quiet hours. Current permission: ${esc(browserPermission)}.</small></span></label>
+            <div class="form-actions"><button class="button button-primary" type="submit">Save notification settings</button><button class="button button-quiet" type="button" id="npPermission">Allow browser alerts</button></div>
+          </form>
+        </div>
+      </details>
+      <details>
         <summary>📍 Location &amp; safety</summary>
         <div class="accordion-body" style="padding-top:17px">
           <div class="notice-card" style="margin:0 0 13px"><strong>📍 Precise location</strong><p>Sharing your location helps the authorities recover money if a fraudster ever takes it. Admins only; fraud investigations only — see the Terms &amp; Conditions.</p></div>
@@ -1733,7 +2422,7 @@ async function viewAccount() {
         <div class="accordion-body" style="padding-top:17px">
           <div class="notice-card" style="background:#fff0ed;border-color:#f0c3b9;color:#a84436;margin:0 0 13px">
             <strong>⚠️ Think carefully before deleting</strong>
-            <p style="color:#a84436">Your listings and ongoing bookings will be removed. However, under the Terms &amp; Conditions (v1.1) you agreed to, <b>VICX records — your phone number, IP addresses, devices and activity history — are retained</b> for fraud tracking, and cannot be erased by deleting your account.</p>
+            <p style="color:#a84436">Your listings and ongoing bookings will be removed. However, under the Terms &amp; Conditions (v2.0) you agreed to, <b>VICX records — your phone number, IP addresses, devices and activity history — are retained</b> for fraud tracking, and cannot be erased by deleting your account.</p>
           </div>
           <form class="form-card" id="deleteForm" style="box-shadow:none;max-width:none">
             <div class="form-field">
@@ -1751,7 +2440,7 @@ async function viewAccount() {
   $('#profileForm').onsubmit = async e => {
     e.preventDefault();
     try {
-      const d2 = await api('/api/profile', { method: 'PATCH', body: { name: $('#pfName').value, phone: $('#pfPhone').value, bio: $('#pfBio').value } });
+      const d2 = await api('/api/profile', { method: 'PATCH', body: { name: $('#pfName').value, phone: $('#pfPhone').value, bio: $('#pfBio').value, state: $('#pfState').value, institution: selectedInstitution('pf'), campus: $('#pfCampus').value, preferredLocation: $('#pfLocation').value } });
       me = d2.user;
       toast('Profile saved.');
       route();
@@ -1781,6 +2470,45 @@ async function viewAccount() {
     } catch (err) { toast(err.message, true); }
   };
   $$('[data-settheme]').forEach(b => b.onclick = () => { applyTheme(b.dataset.settheme); route(); });
+  bindLocationFields('pf');
+  const notificationPrefsForm = $('#notificationPrefsForm');
+  const notificationPermission = $('#npPermission');
+  if (notificationPermission) notificationPermission.onclick = async () => {
+    if (typeof Notification === 'undefined') return toast('Browser alerts are not supported on this device.', true);
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission === 'granted') { $('#npBrowser').checked = true; toast('Quiet browser alerts are enabled. Save settings to keep this choice.'); }
+      else toast('Browser permission was not granted. In-app notifications will still work.', true);
+    } catch (e) { toast('Browser permission could not be requested here. In-app notifications will still work.', true); }
+  };
+  if (notificationPrefsForm) notificationPrefsForm.onsubmit = async e => {
+    e.preventDefault();
+    const prefs = {
+      messages: $('#npMessages').checked,
+      transactions: $('#npTransactions').checked,
+      offers: $('#npOffers').checked,
+      newItems: $('#npNewItems').checked,
+      freeCorner: $('#npFreeCorner').checked,
+      needs: $('#npNeeds').checked,
+      rewards: $('#npRewards').checked,
+      browser: $('#npBrowser').checked,
+      quietStart: $('#npQuietStart').value || '22:00',
+      quietEnd: $('#npQuietEnd').value || '07:00'
+    };
+    try {
+      const saved = await api('/api/profile', { method: 'PATCH', body: { notificationPreferences: prefs } });
+      me = saved.user || me;
+      me.notificationPreferences = prefs;
+      try { localStorage.setItem('cri-notification-preferences', JSON.stringify(prefs)); } catch (e) {}
+      if (saved.notificationPreferencesSaved === false) toast('Saved on this device. Apply the CRI notification migration to sync these choices across devices.', true);
+      else toast('Notification settings saved.');
+      renderNav();
+    } catch (err) { toast(err.message, true); }
+  };
+  const ambassadorLink = $('#ambassadorLink');
+  if (ambassadorLink) ambassadorLink.onclick = () => nav('ambassador');
+  const accountInvite = $('#accountInvite');
+  if (accountInvite) accountInvite.onclick = shareInvite;
   const locBtn = $('#locBtn');
   if (locBtn) {
     const box = $('#locBox');
@@ -1819,7 +2547,7 @@ async function viewAccount() {
   }).catch(() => {});
   $('#signoutBtn').onclick = async () => {
     await api('/api/auth/signout', { method: 'POST' });
-    me = null; isAdmin = false;
+    me = null; isAdmin = false; setClientSessionToken('');
     toast('Signed out. See you soon!');
     nav('home');
   };
@@ -1831,7 +2559,7 @@ async function viewAccount() {
     btn.disabled = true; btn.textContent = 'Deleting…';
     try {
       await api('/api/account/delete', { method: 'POST', body: { password: $('#delPass').value } });
-      me = null; isAdmin = false;
+      me = null; isAdmin = false; setClientSessionToken('');
       toast('Account deleted. VICX records retained per the Terms & Conditions.');
       nav('home');
     } catch (err) {
@@ -1843,7 +2571,7 @@ async function viewAccount() {
 
 /* ---------------- view: admin ---------------- */
 async function viewAdmin() {
-  const [d, fx] = await Promise.all([api('/api/admin/data'), api('/api/vicx/data').catch(() => null)]);
+  const [d, fx, dir] = await Promise.all([api('/api/admin/data'), api('/api/vicx/data').catch(() => null), api('/api/directory').catch(() => directory)]);
   const s = d.stats;
   const finance = fx ? fx.finance : { commissionBalance: 0, escrowHeld: 0, withdrawals: [], companyLedger: [] };
   const refundRequests = d.refundRequests || [];
@@ -1858,7 +2586,7 @@ async function viewAdmin() {
     <div class="page-intro">
       <span class="eyebrow"><i></i>Administration</span>
       <h1>Market control room</h1>
-      <p>Oversee the marketplace and set the commission rate charged on every sale.</p>
+      <p>Oversee the marketplace. The policy is fixed: first three qualifying purchases are commission-free for buyers, later purchases carry 1%, and sellers pay 2.5%.</p>
       <p style="margin-top:10px"><button class="button button-quiet button-small" data-nav="vicx">🛡️ Open the VICX anti-fraud console</button></p>
     </div>
     <div class="admin-grid">
@@ -1917,15 +2645,19 @@ async function viewAdmin() {
     </table>` : ''}
     <div class="form-card" style="max-width:none;margin-bottom:26px">
       <span class="eyebrow"><i></i>Settings</span>
-      <h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0 12px">Commission rate</h2>
+      <h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0 12px">Commission policy</h2>
       <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap">
-        <div class="form-field" style="max-width:220px">
-          <label for="adRate">Rate charged to buyers (%)</label>
-          <input id="adRate" type="number" min="0" max="50" step="0.5" value="${settings.commissionRate}">
+        <div class="form-field" style="max-width:270px">
+          <label for="adRate">Fixed seller commission (%)</label>
+          <input id="adRate" type="number" min="2.5" max="2.5" step="0.1" value="2.5" readonly aria-readonly="true">
         </div>
-        <button class="button button-primary" id="adRateSave">Save rate</button>
+        <button class="button button-primary" id="adRateSave">Confirm policy</button>
       </div>
-      <small>Existing listings keep the rate they were posted with. New listings and new orders use the updated rate.</small>
+      <small>Buyer policy: first 3 qualifying purchases are 0%; purchase 4 onward is 1%. Existing booking records keep their stored historical split. New listings and bookings always snapshot seller 2.5% and the buyer's current fee tier.</small>
+    </div>
+    <div class="form-card" style="max-width:none;margin-bottom:26px">
+      <span class="eyebrow"><i></i>Nationwide directory</span><h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0 12px">Add an institution or campus</h2>
+      <form id="adminInstitutionForm"><div class="form-grid"><div class="form-field"><label for="adInstName">Institution name</label><input id="adInstName" maxlength="180" placeholder="e.g. University of Nigeria, Nsukka" required></div><div class="form-field"><label for="adInstState">State</label><select id="adInstState"><option value="">Choose state</option>${stateOpts('', false)}</select></div><div class="form-field"><label for="adInstType">Institution type</label><select id="adInstType"><option value="university">University</option><option value="polytechnic">Polytechnic</option><option value="college_of_education">College of education</option><option value="other">Other recognised tertiary</option></select></div><div class="form-field"><label for="adInstCampuses">Campuses</label><input id="adInstCampuses" maxlength="500" placeholder="Main Campus, City Campus"></div><div class="form-actions full-field"><button class="button button-primary" type="submit">Add to directory</button></div></div></form><div class="directory-admin-list">${(dir.institutions || []).map(i => `<span class="meta-chip">${esc(i.name)} · ${esc(i.state)} · ${(i.campuses || []).length} campus${(i.campuses || []).length === 1 ? '' : 'es'}</span>`).join('')}</div>
     </div>
     <div class="section-heading"><div><span class="eyebrow"><i></i>People</span><h2>Users (${d.users.length})</h2></div></div>
     <table class="admin-table" style="margin-bottom:26px">
@@ -1938,7 +2670,7 @@ async function viewAdmin() {
       <tbody>${d.items.map(i => `<tr>
         <td><strong>${esc(i.title)}</strong><br><small style="color:var(--muted)">${esc(i.category)}</small></td>
         <td>${esc(i.seller ? i.seller.name : '—')}</td>
-        <td>${naira(i.price)}</td><td>${naira(i.commission)} (${i.commissionRate}%)</td>
+        <td>${i.listingType === 'free' ? 'FREE' : naira(i.price)}</td><td>${i.listingType === 'free' ? 'No commission' : naira(i.sellerCommission)} (${i.sellerCommissionRate ?? i.commissionRate ?? settings.sellerCommissionRate}%)</td>
         <td><span class="status-badge ${i.status === 'sold' ? 'status-completed' : 'status-accepted'}"><i></i>${i.status}</span></td>
         <td><button class="button button-danger button-small" data-adm-del="${esc(i.id)}">Remove</button></td>
       </tr>`).join('')}</tbody>
@@ -1947,11 +2679,14 @@ async function viewAdmin() {
   $('#adRateSave').onclick = async () => {
     const rate = Number($('#adRate').value);
     try {
-      const r = await api('/api/admin/settings', { method: 'PATCH', body: { commissionRate: rate } });
-      settings.commissionRate = r.commissionRate;
-      toast('Commission rate set to ' + r.commissionRate + '%.');
+      const r = await api('/api/admin/settings', { method: 'PATCH', body: { sellerCommissionRate: 2.5 } });
+      settings.commissionRate = r.commissionRate; settings.sellerCommissionRate = 2.5; settings.buyerCommissionRate = 0; settings.buyerRateAfterFree = 1; settings.buyerFreePurchases = 3;
+      toast('Commission policy confirmed: 2.5% seller · first 3 buyer purchases free, then 1%.');
     } catch (e) { toast(e.message, true); }
   };
+  const adminInstitutionForm = $('#adminInstitutionForm');
+  if (adminInstitutionForm) adminInstitutionForm.onsubmit = async e => { e.preventDefault(); try { await api('/api/admin/institutions', { method: 'POST', body: { name: $('#adInstName').value.trim(), state: $('#adInstState').value, type: $('#adInstType').value, campuses: $('#adInstCampuses').value.split(',').map(x => x.trim()).filter(Boolean) } }); toast('Institution added to the nationwide directory.'); viewAdmin(); } catch (err) { toast(err.message, true); } };
+
   $$('[data-wd]').forEach(b => b.onclick = async () => {
     try {
       await api('/api/admin/withdrawals/' + b.dataset.id, { method: 'PATCH', body: { action: b.dataset.wd } });
@@ -1983,19 +2718,20 @@ function viewTerms() {
   $('#screen').innerHTML = `
   <div class="page-shell">
     <div class="page-intro">
-      <span class="eyebrow"><i></i>Legal · Version 1.3</span>
+      <span class="eyebrow"><i></i>Legal · Version 2.0</span>
       <h1>Terms &amp; Conditions</h1>
-      <p>The rules of CRI Campus Thrift Hub, operated by Classic Resource Innovation Ltd. By creating an account you agree to everything on this page — including the <b>5% buyer fee, 5% seller fee and VICX</b> anti-fraud tracking system. If you do not agree, please do not create an account.</p>
+      <p>The rules of CRI Campus Thrift Hub, operated by Classic Resource Innovation Ltd. By creating an account you agree to everything on this page — including the <b>first-three-purchases buyer policy, fixed 2.5% seller fee and VICX</b> anti-fraud tracking system. If you do not agree, please do not create an account.</p>
+      ${supportHtml()}
     </div>
     <div class="policy-card">
       <h2>1. About the market</h2>
-      <p>CRI Campus Thrift Hub is a student marketplace operated by CRI — Classic Resource Innovation Ltd. It connects student sellers with student buyers of fairly-used items. The platform arranges listings, bookings, escrow and messages; it does not own the items. Where Paystack is enabled, payment is processed through Paystack and governed by the escrow rules below.</p>
+      <p>CRI Campus Thrift Hub is a student marketplace operated by CRI — Classic Resource Innovation Ltd. It connects student sellers with student buyers of fairly-used items. The platform arranges listings, bookings, escrow and messages; it does not own the items. It is not a business advertising directory, student-services marketplace or business-promotion section. Where Paystack is enabled, payment is processed through Paystack and governed by the escrow rules below.</p>
       <h2>2. Your account</h2>
       <p>You must provide your real full name, a valid email address, and — optionally but recommended — a phone number. One account per person. You are responsible for keeping your password safe and for everything done through your account.</p>
       <h2>3. Trading rules</h2>
       <p>List only legal items you truly own, describe them honestly, and price them fairly. Prohibited: stolen goods, counterfeit items, weapons, drugs, and any form of payment scam. Misleading listings will be removed and repeat offenders suspended.</p>
       <h2>4. Commission, escrow and bookings</h2>
-      <p>Every transaction has a <b>5% buyer commission</b> added to the item price and a separate <b>5% seller commission</b> deducted from the seller's payout. For example, a ₦10,000 item means the buyer pays ₦10,500, the seller receives ₦9,500 after delivery is confirmed, and CRI receives ₦1,000 total commission. The exact breakdown is shown before booking.</p>
+      <p>The first <b>three qualifying purchases</b> for each buyer have <b>0% buyer commission</b>. From the fourth purchase onward, the buyer commission is <b>1%</b>. Sellers pay a fixed <b>2.5%</b> commission on marketplace sales. For example, on a ₦10,000 item a buyer within the first three purchases pays ₦10,000; a later buyer pays ₦10,100. In both cases, the seller receives ₦9,750 after escrow release and CRI receives the applicable commission. The buyer count and exact fee split are captured on the booking before payment; historical bookings are never silently repriced.</p>
       <p>When a buyer books an item, it is reserved for 24 hours. After the buyer records payment, the money is held in escrow: the seller can see payment but cannot withdraw it. The seller must promptly provide a phone number, delivery time and meeting location. The seller is paid only after the buyer confirms receipt. If delivery has not happened within 24 hours of payment, the buyer may request a refund; <b>only an administrator can authorize that refund</b>. Completed purchases are stamped with the official SOLD seal.</p>
       <h2>5. VICX — anti-fraud tracking and disclosure</h2>
       <p>To protect honest students from fraud and misconduct, our <b>VICX</b> system (Verified Identity &amp; Connection eXchange) records, for every account:</p>
@@ -2018,7 +2754,8 @@ function viewTerms() {
       <h2>10. Changes to these terms</h2>
       <p>We may update these terms as the market grows. Material changes will be announced, and continued use of the market means you accept the updated version.</p>
       <h2>11. Contact</h2>
-      <p>Questions about these terms, or a fraud report? Contact the market administrator from your Account page.</p>
+      <p>Questions about these terms, support requests, complaints or a fraud report? Use the support contacts below. Keep payment and delivery evidence so the team can investigate securely.</p>
+      ${supportHtml()}
     </div>
   </div>`;
 }
@@ -2095,7 +2832,7 @@ async function viewVicx() {
         <td>${b.kind === 'device' ? '💻 Device' : '🌐 IP address'}</td>
         <td><code>${esc(b.value)}</code></td>
         <td>${esc(b.reason)}</td>
-        <td>${timeAgo(b.at)}</td>
+        <td>${timeAgo(b.createdAt || b.at)}</td>
       </tr>`).join('')}</tbody>
     </table>` : ''}
 
@@ -2228,7 +2965,7 @@ async function viewCaseReport(r) {
       <table class="report-table">
         <tr><td>Allegation</td><td><b>Payment accepted for an item that was never delivered (non-delivery fraud)</b></td></tr>
         <tr><td>Item</td><td>${esc(c.itemTitle)}</td></tr>
-        <tr><td>Amount paid (held in escrow)</td><td><b>${naira(c.amount)}</b> (${naira(c.amount - Math.round(c.amount / 11))} price + commission)</td></tr>
+        <tr><td>Amount paid (held in escrow)</td><td><b>${naira(c.amount)}</b> — transaction total held in CRI escrow</td></tr>
         <tr><td>Payment recorded</td><td>${dt(c.paidAt)}</td></tr>
         <tr><td>Case opened</td><td>${dt(c.createdAt)}</td></tr>
         <tr><td>Case status</td><td><b>${esc(c.status).toUpperCase()}</b>${c.resolution ? ' — ' + esc(c.resolution) : ''}</td></tr>
@@ -2286,6 +3023,7 @@ function viewPrivacy() {
       <span class="eyebrow"><i></i>Legal</span>
       <h1>Privacy policy</h1>
       <p>How CRI Campus Thrift Hub handles your information.</p>
+      ${supportHtml()}
     </div>
     <div class="policy-card">
       <h2>1. Who we are</h2>
@@ -2318,7 +3056,7 @@ function bindCards() {
 function openMobileMenu() {
   const root = $('#modalRoot');
   const links = me
-    ? [['market', '🛍️ Market'], ['messages', '💬 Messages'], ['bookings', '🗓️ Bookings'], ['wallet', '👛 Wallet'], ['my-listings', '📦 My listings'], ['account', '👤 Account'], ['sell', '＋ Sell an item'], ...(isAdmin ? [['admin', '🛠️ Admin'], ['vicx', '🛡️ VICX']] : [])]
+    ? [['market', '🛍️ Market'], ['free', '🎁 Free Corner'], ['need', '🔎 I Need It'], ['rewards', '⭐ Campus Rewards'], ['messages', '💬 Messages'], ['bookings', '🗓️ Bookings'], ['wallet', '👛 Wallet'], ['my-listings', '📦 My listings'], ['account', '👤 Account'], ['sell', '＋ Sell an item'], ...(isAdmin ? [['admin', '🛠️ Admin'], ['vicx', '🛡️ VICX']] : [])]
     : [['home', '🏠 Home'], ['privacy', '🔒 Privacy']];
   root.innerHTML = `
   <div class="modal-backdrop">
@@ -2327,7 +3065,7 @@ function openMobileMenu() {
       <h2 style="font-size:19px">Menu</h2>
       <div style="display:flex;flex-direction:column;gap:7px;margin-top:14px">
         ${links.map(([n, l]) => `<button class="button button-quiet" data-nav="${n}" style="justify-content:flex-start">${l}</button>`).join('')}
-        ${me ? '<button class="button button-danger" id="mmSignout">Sign out</button>' : '<button class="button button-primary" id="mmSignin">Sign in / Join</button>'}
+        ${me ? '<button class="button button-accent" id="mmInvite" style="justify-content:flex-start">🤝 Invite someone to join</button><button class="button button-danger" id="mmSignout">Sign out</button>' : '<button class="button button-primary" id="mmSignin">Sign in / Join</button>'}
       </div>
     </div>
   </div>`;
@@ -2336,7 +3074,8 @@ function openMobileMenu() {
   $('#mmClose').onclick = close;
   root.querySelector('.modal-backdrop').onclick = e => { if (e.target.classList.contains('modal-backdrop')) close(); };
   $$('[data-nav]', root).forEach(b => { b.onclick = () => close(); });
-  if ($('#mmSignout')) $('#mmSignout').onclick = async () => { await api('/api/auth/signout', { method: 'POST' }); me = null; isAdmin = false; close(); nav('home'); };
+  if ($('#mmInvite')) $('#mmInvite').onclick = () => { close(); shareInvite(); };
+  if ($('#mmSignout')) $('#mmSignout').onclick = async () => { await api('/api/auth/signout', { method: 'POST' }); me = null; isAdmin = false; setClientSessionToken(''); close(); nav('home'); };
   if ($('#mmSignin')) $('#mmSignin').onclick = () => { close(); openAuth('signin'); };
 }
 
@@ -2357,12 +3096,18 @@ document.addEventListener('click', e => {
 });
 $('#mobileMenuBtn').onclick = openMobileMenu;
 window.addEventListener('hashchange', route);
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstallPrompt = e; renderNav(); });
+window.addEventListener('appinstalled', () => { deferredInstallPrompt = null; toast('CRI Campus Thrift Hub is installed.'); renderNav(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && me) refreshNotifications(); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 (async function boot() {
   try {
-    const [s, m] = await Promise.all([api('/api/settings'), api('/api/me')]);
-    settings = s;
+    const [s, m, dir] = await Promise.all([api('/api/settings'), api('/api/me'), api('/api/directory').catch(() => directory)]);
+    settings = { ...settings, ...s, sellerCommissionRate: 2.5, commissionRate: 2.5, buyerRateAfterFree: 1, buyerFreePurchases: 3, buyerCommissionRate: Number(s.buyerCommissionRate ?? 0) };
+    directory = dir || directory;
     me = m.user;
+    if (!me) setClientSessionToken('');
     isAdmin = !!m.admin;
     const paymentReference = new URL(window.location.href).searchParams.get('paystack_reference');
     if (paymentReference && me) {

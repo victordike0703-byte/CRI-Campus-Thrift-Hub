@@ -1,8 +1,6 @@
 # CRI Campus Thrift Hub 🛍️
 
-A student marketplace by **CRI — Classic Resource Innovation Ltd**, where students list
-fairly-used items for sale and others sign in to browse and buy. Every listing shows a
-clear **price tag** and the **commission** charged, so there are never any surprises.
+A nationwide Nigerian student marketplace by **CRI — Classic Resource Innovation Ltd**, where students list fairly-used items, give usable items away in Free Corner, post I Need It requests and trade safely across states, institutions and campuses. COOU and Anambra are priority launch communities, not a boundary. Every listing shows a clear price tag and the applicable fee policy.
 
 Built with the CRI RentWell Agency design language (deep greens, mint, rounded cards,
 pill badges, blurred sticky header, dark emerald hero).
@@ -16,23 +14,24 @@ node server.js
 Then open **http://localhost:3000** (set `PORT=...` to change the port).
 No installations needed — the server is pure Node.js with zero dependencies.
 
-## Demo accounts
+## Production data and configuration
 
-| Account | Email | Password | Role |
-|---|---|---|---|
-| Market Admin | `admin@cri.ng` | `admin1234` | Admin — set commission rate, view stats |
-| Ada Obi | `ada@cri.ng` | `demo1234` | Student seller (textbook, laptop, lamp) |
-| Tunde Bello | `tunde@cri.ng` | `demo1234` | Student seller (headphones, sneakers, blender) |
+This production build uses the existing Supabase database, real profiles/listings/bookings, Supabase Storage, server-side sessions, Paystack and VICX. There are no demo credentials in this repository. Configure the administrator through Render environment variables (`ADMIN_EMAIL` and `ADMIN_PASSWORD`) and never commit `.env` or third-party secrets.
 
-> ⚠️ Change these passwords before using the market for real (Account → Change password).
+Before deploying the nationwide redesign, run `SUPABASE_MIGRATION_V2.sql` in the existing Supabase SQL Editor. Do not run `seed-items.js` against the production project: the marketplace must not fabricate users, reviews, transactions, statistics or listings.
+
+## Support and complaints
+
+- WhatsApp and calls: **07040755204** — [call](tel:07040755204) or [open WhatsApp](https://wa.me/2347040755204)
+- Email: **classicresourceinnovationltd@gmail.com** — [send an email](mailto:classicresourceinnovationltd@gmail.com)
 
 ## How the commission works
 
-- The admin sets one **commission rate** (default **10%**) in the Admin area.
-- When a student posts an item, the current rate is stored on the listing.
-- Every price display shows three numbers: **Price tag** · **Commission (₦)** · **Buyer pays (total)**.
-- Bookings snapshot the price + commission when the hold is placed, so records stay
-  accurate even if the rate changes later.
+- Each buyer's **first three qualifying purchases carry 0% buyer commission**.
+- From purchase four onward, buyer commission is **1%**.
+- Sellers pay an exact, fixed **2.5% commission** on marketplace sales.
+- The server calculates the buyer count from durable booking records and snapshots both fee amounts on every new booking; historical booking splits are never silently repriced.
+- Registration, browsing, listing and Free Corner are free. Free Corner has no commission.
 
 ## Escrow payments (buyer-confirmed release)
 
@@ -47,15 +46,18 @@ Buyer payments are protected by escrow, exactly as required for a trusted campus
 4. **Seller withdraws** from the Wallet page → the admin pays out (Admin → withdrawals).
 5. **Fraud case open?** The escrow **freezes**. If fraud is confirmed, the buyer is
    **refunded the full amount**; if resolved, the seller is paid.
-6. If the seller delivered but the buyer stays silent for **72 hours**, the escrow
-   **auto-releases** to the seller (standard escrow protection).
+6. Escrow does **not** auto-release to the seller. The seller's funds remain held until the
+   buyer confirms receipt; if delivery fails, only an administrator can authorize the
+   non-delivery refund. This preserves the required buyer-confirmed release control.
 
 ## Fraudster location & law-enforcement recovery
 
-- 🌐 **IP geolocation** — every sign-up/sign-in IP is resolved to city/region/country/ISP
-  (cached in `db.ipLocations`), shown on VICX user cards and case evidence.
+- 🌐 **IP/device evidence** — every sign-up/sign-in IP, parsed device and device
+  fingerprint are retained in VICX records and case evidence. If an IP-location record
+  is available, its broad city/region/country/ISP data is shown to administrators; no
+  precise residential address is inferred or exposed.
 - 📍 **Precise GPS (optional)** — members can share their device location (browser
-  prompt); stored with accuracy and timestamp, disclosed in T&C v1.2.
+  prompt); stored with accuracy and timestamp, disclosed in T&C v2.0.
 - 🖨 **Law-enforcement report** — every fraud case has a printable evidence file
   (`#/case/:id`, admin) with parties, contacts, devices, fingerprints, IPs with
   locations and coordinates, communication record, amounts and statement — ready to
@@ -79,7 +81,7 @@ When a client (buyer) shows interest in an item:
 
 **VICX (Verified Identity & Connection eXchange)** protects the market against fraud
 and misconduct. Under the Terms & Conditions every member must agree to at sign-up
-(v1.1, agree-or-decline), VICX records for every account:
+(v2.0, agree-or-decline), VICX records for every account:
 
 - 📞 the phone number on file
 - 🌐 the **IP address** used at sign-up and every sign-in (via `X-Forwarded-For`)
@@ -106,34 +108,33 @@ and misconduct. Under the Terms & Conditions every member must agree to at sign-
 6. Admins can also suspend/restore any account directly from the console; suspended
    members cannot sign in, and their items cannot be booked.
 
-## 3D design — "Emerald Crystal Dream"
+## Hero design — "Campus Market Loop"
 
-The hero is a surreal, award-style 3D crystal garden (no CDN needed — Three.js r128
-is served locally from `public/vendor/`):
+The home hero uses a lightweight, CSS-only editorial visual rather than the removed
+crystal/prism animation. Four campus-life nodes — Study kit, Tech desk, Hostel home
+and Free Corner — orbit one CRI MARKET LOOP core, with moving route dots that suggest
+trusted exchange across Nigerian campuses. It needs no WebGL, Three.js, CDN or image
+request, so it stays sharp in the PWA and on low-end student phones.
 
-- 💎 **Crystal cluster** — eight faceted glass/chrome crystals (emerald, gold, mint)
-  with fresnel rim-glow shells (custom shader), PMREM environment reflections and
-  glowing etched marks: ₦, ✓ and ★.
-- ✨ **Golden dust** — 340 additive particles drifting around the cluster.
-- 🖱 **Interactions** — **drag** to spin (with inertia), **hover** a crystal to make
-  it hum brighter and grow, **click/tap** a crystal for an energy burst, and
-  **scroll the page** to scatter the cluster — it drifts home when you stop.
-- 🃏 **3D card tilt** — item cards, stat cards, wallet cards and how-it-works cards
-  tilt in 3D toward the cursor (perspective transform, photo zoom, lifted depth
-  shadow). Desktop/fine pointers only — touch devices skip it.
-- 🔘 **Keycap buttons** — primary buttons have a pressed 3D edge that clicks down.
-- 🪟 **3D modal pop** — dialogs enter with depth (translateZ + rotateX spring).
-- 🏷️ **Layered hero** — floating price tags sway in 3D above the scene, and the SOLD
-  seal stamps in with a 3D pop.
-- ♿ **Accessibility** — users with `prefers-reduced-motion` get the calm, static
-  version of everything (no auto-rotation, no tilt, no float).
+The rest of the interaction layer remains deliberately restrained: fine-pointer card
+tilt, pressed keycap buttons, depth-aware modal entry and the stamped SOLD seal all
+turn off or settle when `prefers-reduced-motion` is enabled.
+
+## Nationwide v2 features
+
+- State, institution and campus discovery for universities, polytechnics, colleges of education and other recognised tertiary institutions.
+- Installable PWA with manifest, icons, standalone metadata, service worker, offline shell and browser installation guidance.
+- Free Corner, I Need It, Campus Deals, Hostel Clearance Sales, saved items and notifications.
+- CRI Campus Rewards with referral code/link sharing, points ledger and configurable reward catalogue.
+- Campus ambassador applications and referral/transaction tracking.
+- Completed-transaction reviews only; broad meetup locations only; precise residential addresses are not exposed.
 
 ## Features
 
 - 🔐 Sign up / sign in (scrypt-hashed passwords, HttpOnly session cookies)
 - 📜 **Terms & Conditions with agree/decline gate** at sign-up (incl. VICX consent)
 - 🛡️ **VICX anti-fraud tracking** — phone, IP, device, sign-in & activity trails
-- 🛍️ Browse with search, category / condition filters and price sorting
+- 🛍️ Browse approved marketplace listings publicly with search, category / condition filters and price sorting; sign-in is required for posting, booking, messaging and offers
 - 📸 List items with up to 4 photos (auto-resized in the browser, stored on the server)
 - 🗓️ **24-hour booking holds** with live countdowns and automatic expiry
 - 💰 **Payment recording + seller confirmation**, with a price/commission/total breakdown
@@ -141,28 +142,47 @@ is served locally from `public/vendor/`):
 - 💬 Built-in messaging between buyers and sellers, with item references
 - 📦 "My listings" management (edit price, mark sold, delete)
 - 🌙 Light & dark theme
-- 🛠️ Admin control room (stats, commission rate, users, items) + VICX console
+- 🛠️ Admin control room (stats, fixed commission policy, users, items) + VICX console
 - 📱 Mobile bottom navigation like the CRI app screens
 
 ## Structure
 
 ```
 cri-campus-thrift-hub/
-├── server.js          # HTTP server + JSON API (no dependencies)
-├── seed-items.js      # seeds demo listings (run once, safe to repeat)
-├── data/db.json       # database (users, items, messages, orders, settings)
-├── uploads/           # item photos
-└── public/            # frontend
-    ├── index.html     # app shell
-    ├── styles.css     # CRI RentWell-faithful design system
-    └── app.js         # SPA (home, market, item, sell, messages, orders…)
+├── server.js                    # Node HTTP server and server-side Supabase API layer
+├── SUPABASE_MIGRATION_V2.sql    # additive nationwide schema migration
+├── GO-LIVE-GUIDE.md             # migration, Render and acceptance checklist
+└── public/
+    ├── index.html               # app shell and PWA metadata
+    ├── app.js                   # mobile-first marketplace SPA
+    ├── styles.css               # core CRI design system
+    ├── nationwide-v2.css        # nationwide feature styles
+    ├── manifest.webmanifest     # installable website metadata
+    ├── sw.js                    # offline shell service worker
+    └── icons/                   # PNG/SVG install icons
 ```
 
 ## Backups & data
 
-All data lives in `data/db.json` and `uploads/`. Copy those two to back the market up.
+Production data remains in the existing Supabase project and Supabase Storage. Before
+running the migration, retain the existing `upgrade-backup-*` snapshot and use the
+Supabase backup/restore controls appropriate for the project. Do not replace the live
+project with `data/db.json`, mock data or demo seed records.
 
 ## Deploying
 
 Any Node host works (Render, Railway, Fly.io, a VPS…). Start command: `node server.js`.
 Set the port via the `PORT` environment variable if the host requires it.
+
+## Social listing posters and invitations
+
+After a sale or Free Corner listing is published, the seller is taken to the listing and the CRI social-poster studio opens automatically. The studio uses the first uploaded photo and supports:
+
+- Square social-post and Story-friendly poster layouts.
+- CRI branding, title, price or `FREE`, condition, broad campus/institution/state context and a direct `#/item/<id>` link.
+- Accurate safety messaging: escrow/payment handling where enabled, seller payout after buyer receipt confirmation, public-campus meetups, on-platform conversations, and VICX recording relevant signals to help investigate fraud or misconduct.
+- `Download poster`, native `Share poster`, `Share on WhatsApp` and `Copy listing link` actions.
+
+Poster rendering is client-side with Canvas. It intentionally never uses a seller phone number, email, collection-location field or precise GPS coordinates. Remote image export depends on the image host permitting browser canvas access; the UI reports an export error rather than claiming a successful share.
+
+Logged-in students can use the prominent **Invite someone to join** control in the header, home quick actions or Account page. It reuses the existing Campus Rewards referral code/link and offers native share when available, with WhatsApp, Telegram, Facebook and copy-link fallbacks. The original Campus Rewards sharing controls remain available.

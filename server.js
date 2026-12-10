@@ -7,10 +7,10 @@
 'use strict';
 
 const http = require('http');
-const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
@@ -73,7 +73,11 @@ async function sbRequest(method, tablePath, body = {}, useServiceRole = true) {
   const text = await res.text();
   if (!res.ok) {
     console.error(`Supabase ${method} ${tablePath} → ${res.status}: ${text.slice(0, 500)}`);
-    throw new Error(`Supabase ${method} ${tablePath} → ${res.status}`);
+    const err = new Error(`Supabase ${method} ${tablePath} → ${res.status}`);
+    err.status = res.status;
+    err.supabaseBody = text;
+    try { err.supabaseCode = JSON.parse(text).code; } catch (e) {}
+    throw err;
   }
   if (!text || text.trim() === '') return [];
   try { return JSON.parse(text); } catch (e) { return text; }
@@ -113,7 +117,20 @@ const TABLES = {
   deletedAccounts: 'deleted_accounts',
   withdrawals: 'withdrawals',
   sessions: 'sessions',
-  settings: 'settings'
+  settings: 'settings',
+  institutions: 'institutions',
+  needRequests: 'need_requests',
+  needResponses: 'need_responses',
+  freeInterests: 'free_interests',
+  itemSaves: 'item_saves',
+  notifications: 'notifications',
+  referralEvents: 'referral_events',
+  rewardLedger: 'reward_ledger',
+  rewardCatalog: 'reward_catalog',
+  rewardRedemptions: 'reward_redemptions',
+  ambassadors: 'ambassadors',
+  reviews: 'reviews',
+  offers: 'offers'
 };
 
 /* ---------------- DB helpers ---------------- */
@@ -132,6 +149,9 @@ async function dbInsert(table, body) {
   const rows = await sb.insert(table, body);
   return toCamel(rows || []);
 }
+function isMissingSchemaColumnError(err) {
+  return !!err && (err.supabaseCode === 'PGRST204' || /PGRST204|Could not find the ['\"]?[^'\"]+['\"]? column/i.test(String(err.supabaseBody || err.message || '')));
+}
 
 async function dbUpdate(table, filter, body) {
   const rows = await sb.update(table, toSnakeFilter(filter), body);
@@ -140,6 +160,25 @@ async function dbUpdate(table, filter, body) {
 
 async function dbDelete(table, filter) {
   await sb.delete(table, toSnakeFilter(filter));
+}
+
+// New growth features are deployed with an idempotent SQL migration. These helpers
+// keep the public marketplace readable while an administrator is finishing that migration.
+async function optionalFind(table, filter = '', select = '*') {
+  try { return await dbFind(table, filter, select); }
+  catch (e) { console.warn(`Optional table ${table} unavailable: ${e.message}`); return []; }
+}
+async function optionalFindOne(table, filter, select = '*') {
+  try { return await dbFindOne(table, filter, select); }
+  catch (e) { return null; }
+}
+async function optionalInsert(table, body) {
+  try { return await dbInsert(table, body); }
+  catch (e) { console.warn(`Optional insert ${table} skipped: ${e.message}`); return []; }
+}
+async function optionalUpdate(table, filter, body) {
+  try { return await dbUpdate(table, filter, body); }
+  catch (e) { console.warn(`Optional update ${table} skipped: ${e.message}`); return []; }
 }
 
 async function dbUpsert(table, body) {
@@ -159,14 +198,20 @@ async function dbUpsert(table, body) {
 const uid = (p) => (p || 'x') + '_' + crypto.randomBytes(9).toString('hex');
 const now = () => Date.now();
 
-function fail(res, code, msg) {
-  res.writeHead(code, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: msg }));
+function writeJson(res, code, data) {
+  const body = JSON.stringify(data);
+  // API responses can contain sessions, buyer-specific fee tiers, payment state
+  // or fraud data. Never let a browser, proxy or service worker cache them.
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Vary': 'Cookie',
+    'Content-Length': Buffer.byteLength(body)
+  });
+  res.end(body);
 }
-function ok(res, data) {
-  res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(data));
-}
+function fail(res, code, msg) { writeJson(res, code, { error: msg }); }
+function ok(res, data) { writeJson(res, 200, data); }
 function money(n) { return Math.round(Number(n) || 0); }
 
 /* ---------------- passwords & sessions ---------------- */
@@ -197,8 +242,14 @@ function parseCookies(req) {
   }
   return out;
 }
+function requestSessionToken(req) {
+  const cookieToken = parseCookies(req)[COOKIE];
+  const headerToken = String(req.headers['x-cri-session'] || '').trim();
+  const token = cookieToken || headerToken;
+  return /^[a-f0-9]{64}$/i.test(token) ? token : '';
+}
 async function currentUser(req) {
-  const token = parseCookies(req)['cri_session'];
+  const token = requestSessionToken(req);
   if (!token) return null;
   const s = await dbFindOne(TABLES.sessions, `token=eq.${token}&expiresAt=gt.${new Date().toISOString()}`);
   if (!s) return null;
@@ -209,7 +260,18 @@ async function currentUser(req) {
 
 const COOKIE = 'cri_session';
 const SESSION_DAYS = 30;
-const isHttps = (req) => String(req.headers['x-forwarded-proto'] || '') === 'https';
+function isHttps(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const forwarded = String(req.headers.forwarded || '').toLowerCase();
+  return proto === 'https' || /(?:^|;)\s*proto=https/.test(forwarded) || String(req.headers['x-forwarded-ssl'] || '').toLowerCase() === 'on' || !!(req.socket && req.socket.encrypted);
+}
+function sessionCookie(token, req, maxAge = SESSION_DAYS * 86400) {
+  const secure = isHttps(req);
+  // Arena's live preview runs inside an iframe. SameSite=None is required for
+  // the HttpOnly session cookie to accompany authenticated POSTs there.
+  const sameSite = secure ? 'None' : 'Lax';
+  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+}
 
 /* ---------------- security headers & rate limiting ---------------- */
 function securityHeaders(req, res) {
@@ -233,6 +295,7 @@ function securityHeaders(req, res) {
 }
 
 const rlBuckets = new Map();
+const MAX_RATE_LIMIT_BUCKETS = 20000;
 const RL = { auth: { max: 12, window: 5 * 60e3 }, api: { max: 240, window: 60e3 } };
 function rateLimit(req, pathname) {
   const kind = pathname.startsWith('/api/auth/') ? 'auth' : 'api';
@@ -240,7 +303,13 @@ function rateLimit(req, pathname) {
   const key = clientIp(req) + '|' + kind;
   const t = Date.now();
   let b = rlBuckets.get(key);
-  if (!b || t - b[1] > window) { b = [0, t]; rlBuckets.set(key, b); }
+  if (!b || t - b[1] > window) {
+    if (!b && rlBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+      const oldest = rlBuckets.keys().next().value;
+      if (oldest) rlBuckets.delete(oldest);
+    }
+    b = [0, t]; rlBuckets.set(key, b);
+  }
   b[0]++;
   return b[0] > max ? Math.ceil((b[1] + window - t) / 1000) : 0;
 }
@@ -288,12 +357,26 @@ async function logVicx(userId, email, event, req, note) {
   });
 }
 async function blacklistHits(req) {
-  const dev = deviceId(req);
-  const ip = clientIp(req);
-  const vals = [dev, ip].filter(Boolean);
-  if (vals.length === 0) return [];
-  const hits = await dbFind(TABLES.blacklist, `kind=in.(device,ip)&value=in.(${vals.map(v => `'${v}'`).join(',')})`);
+  const checks = [['device', deviceId(req)], ['ip', clientIp(req)]].filter(([, value]) => value);
+  if (!checks.length) return [];
+  const hits = [];
+  for (const [kind, value] of checks) {
+    try {
+      const rows = await dbFind(TABLES.blacklist, `kind=eq.${kind}&value=eq.${encodeURIComponent(value)}`);
+      hits.push(...rows);
+    } catch (e) {
+      // A temporary VICX read failure should not turn every sign-in into a 500.
+      console.warn('VICX blacklist lookup skipped:', e.message);
+    }
+  }
   return hits;
+}
+
+async function rejectBlacklisted(req, email) {
+  const hits = await blacklistHits(req);
+  if (!hits.length) return false;
+  try { await logVicx(null, email || 'unknown', 'vicx_alert', req, 'Blacklisted device or IP attempted access'); } catch (e) {}
+  return true;
 }
 
 /* ---------------- IP geolocation ---------------- */
@@ -347,22 +430,30 @@ async function companyLedgerAdd(type, amount, note) {
 async function releaseEscrow(bookingId, how) {
   const bk = await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`);
   if (!bk) return;
-  const sellerCommission = Math.round(bk.price * 0.05);
-  const sellerReceive = bk.price - sellerCommission;
+  // Use the fee captured on the booking: historical bookings keep their old
+  // split, while new 2.5% seller bookings and the buyer's first-three policy are released correctly.
+  const sellerCommission = Number(bk.sellerCommission ?? Math.round(Number(bk.price || 0) * 0.05));
   await dbUpdate(TABLES.bookings, `id=eq.${bookingId}`, { status: 'released', releasedAt: new Date().toISOString(), releaseMethod: how, updatedAt: new Date().toISOString() });
-  await ledgerAdd(bk.sellerId, 'escrow_release', sellerReceive, `Escrow released — ${how}`);
-  await ledgerAdd(bk.sellerId, 'seller_commission', -sellerCommission, `Seller commission 5% — booking ${bookingId}`);
-  const c = await companyWallet();
+  await ledgerAdd(bk.sellerId, 'escrow_release', Number(bk.price || 0), `Escrow released — ${how}`);
+  if (sellerCommission) await ledgerAdd(bk.sellerId, 'seller_commission', -sellerCommission, `Seller commission — booking ${bookingId}`);
   await companyLedgerAdd('commission', sellerCommission, `Seller commission — booking ${bookingId}`);
-  const buyerCommission = Number(bk.buyerCommission ?? bk.commission ?? Math.round(bk.price * 0.05));
+  const buyerCommission = Number(bk.buyerCommission ?? bk.commission ?? Math.round(Number(bk.price || 0) * 0.05));
   if (buyerCommission) await companyLedgerAdd('commission', buyerCommission, `Buyer commission — booking ${bookingId}`);
+  const policy = await getRewardPolicy();
+  await rewardAdd(bk.sellerId, policy.completedSale, 'completed_sale', 'Successful sale — buyer confirmed receipt');
+  await notify(bk.sellerId, 'payment', 'Your payout is now in your CRI wallet', `The buyer confirmed receipt. Your payout for booking ${bookingId} is now available in your CRI wallet.`, { bookingId, itemId: bk.itemId, dedupeKey: `escrow-release-seller:${bookingId}` });
+  await notify(bk.buyerId, 'transaction', 'Transaction completed', 'Your receipt was confirmed and escrow was released to the seller.', { bookingId, itemId: bk.itemId, dedupeKey: `escrow-release-buyer:${bookingId}` });
   await dbUpdate(TABLES.items, `id=eq.${bk.itemId}`, { status: 'sold', updatedAt: new Date().toISOString() });
 }
-async function refundEscrow(bookingId, why) {
+async function refundEscrow(bookingId, why, resolvedBy = null) {
   const bk = await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`);
   if (!bk) return;
-  await dbUpdate(TABLES.bookings, `id=eq.${bookingId}`, { status: 'refunded', updatedAt: new Date().toISOString(), refundReason: why || 'fraud case' });
-  await ledgerAdd(bk.buyerId, 'escrow_refund', bk.total, `Escrow refunded — ${why || 'fraud case'}`);
+  const patch = { status: 'refunded', updatedAt: new Date().toISOString(), refundReason: why || 'fraud case' };
+  if (resolvedBy) { patch.refundResolvedBy = resolvedBy; patch.refundResolvedAt = new Date().toISOString(); }
+  await dbUpdate(TABLES.bookings, `id=eq.${bookingId}`, patch);
+  await ledgerAdd(bk.buyerId, 'escrow_refund', Number(bk.total || 0), `Escrow refunded — ${why || 'fraud case'}`);
+  await notify(bk.buyerId, 'payment', 'Escrow refunded', 'Your authorized refund has been credited to your CRI wallet.', { bookingId, itemId: bk.itemId, dedupeKey: `escrow-refund-buyer:${bookingId}` });
+  await notify(bk.sellerId, 'transaction', 'Booking refunded', 'This booking was refunded under the CRI dispute process. Contact support if you need help reviewing it.', { bookingId, itemId: bk.itemId, dedupeKey: `escrow-refund-seller:${bookingId}` });
 }
 
 /* ---------------- image/video upload to Supabase Storage ---------------- */
@@ -397,7 +488,7 @@ async function saveDataUrl(dataUrl, bucket = 'item-photos') {
 const PORT = process.env.PORT || 3000;
 const MAX_BODY = 100 * 1024 * 1024;
 const MAX_PHOTOS = 4;
-const TNC_VERSION = '1.3';
+const TNC_VERSION = '2.0';
 const ESCROW_AUTO_RELEASE_MS = 72 * 3600 * 1000;
 const BOOKING_MS = 24 * 3600 * 1000;
 
@@ -412,6 +503,374 @@ const CATEGORIES = [
   'Other Items'
 ];
 const CONDITIONS = ['Like new', 'Fairly used', 'Heavily used'];
+const DEFAULT_PRICING = { buyerRate: 1, sellerRate: 2.5, buyerFreePurchases: 3, currency: 'NGN' };
+const SUPPORT_CONTACT = Object.freeze({
+  phone: '07040755204',
+  email: 'classicresourceinnovationltd@gmail.com',
+  whatsapp: '2347040755204'
+});
+const SETTINGS_CACHE_MS = 30 * 1000;
+const DIRECTORY_CACHE_MS = 60 * 1000;
+let pricingCache = null;
+let pricingLoad = null;
+let directoryCache = null;
+let directoryLoad = null;
+const NIGERIAN_STATES = ['Abia','Adamawa','Akwa Ibom','Anambra','Bauchi','Bayelsa','Benue','Borno','Cross River','Delta','Ebonyi','Edo','Ekiti','Enugu','Gombe','Imo','Jigawa','Kaduna','Kano','Katsina','Kebbi','Kogi','Kwara','Lagos','Nasarawa','Niger','Ogun','Ondo','Osun','Oyo','Plateau','Rivers','Sokoto','Taraba','Yobe','Zamfara','Federal Capital Territory'];
+const STATIC_INSTITUTIONS = [
+  { name: 'Chukwuemeka Odumegwu Ojukwu University (COOU)', state: 'Anambra', type: 'university', campuses: ['Igbariam Campus', 'Awka Campus', 'Uli Campus'] },
+  { name: 'Nnamdi Azikiwe University (UNIZIK)', state: 'Anambra', type: 'university', campuses: ['Awka Campus', 'Nnewi Campus'] },
+  { name: 'Federal Polytechnic Oko', state: 'Anambra', type: 'polytechnic', campuses: ['Oko Campus', 'Umunze Campus'] },
+  { name: 'Nwafor Orizu College of Education', state: 'Anambra', type: 'college_of_education', campuses: ['Nsugbe Campus'] },
+  { name: 'Anambra State Polytechnic', state: 'Anambra', type: 'polytechnic', campuses: ['Mgbakwu Campus'] },
+  { name: 'Tansian University', state: 'Anambra', type: 'university', campuses: ['Umunya Campus'] }
+];
+
+async function getPricing() {
+  const nowMs = Date.now();
+  if (pricingCache && pricingCache.expiresAt > nowMs) return { ...pricingCache.value };
+  if (pricingLoad) return pricingLoad;
+  pricingLoad = (async () => {
+    // The current CRI policy is intentionally fixed: a buyer's first three
+    // qualifying purchases are fee-free, then buyer commission is 1%; sellers
+    // pay exactly 2.5%. The settings row is still read for migration health, but
+    // stale values must never leak into a new transaction.
+    let policy = { ...DEFAULT_PRICING };
+    try {
+      const row = await dbFindOne(TABLES.settings, 'key=eq.pricing');
+      const value = row && row.value ? row.value : null;
+      if (value && Number(value.buyerRate) === DEFAULT_PRICING.buyerRate && Number(value.sellerRate) === DEFAULT_PRICING.sellerRate && Number(value.buyerFreePurchases) === DEFAULT_PRICING.buyerFreePurchases) {
+        policy = { ...DEFAULT_PRICING };
+      }
+    } catch (e) {}
+    pricingCache = { value: policy, expiresAt: Date.now() + SETTINGS_CACHE_MS };
+    return { ...policy };
+  })().finally(() => { pricingLoad = null; });
+  return pricingLoad;
+}
+
+let bookingPurchaseNumberSupported = null;
+async function supportsBookingPurchaseNumber() {
+  if (bookingPurchaseNumberSupported !== null) return bookingPurchaseNumberSupported;
+  try {
+    await sb.select(TABLES.bookings, 'select=buyer_purchase_number&limit=1');
+    bookingPurchaseNumberSupported = true;
+  } catch (e) {
+    // The additive migration may not be applied on an old preview. Fee splits
+    // still work there; production migration adds the audit column.
+    bookingPurchaseNumberSupported = false;
+  }
+  return bookingPurchaseNumberSupported;
+}
+
+const PURCHASE_SLOT_STATUSES = 'active,paid,delivered,overdue,refund_requested,released,confirmed';
+async function buyerPurchaseCount(profileId) {
+  if (!profileId) return 0;
+  try {
+    const rows = await dbFind(TABLES.bookings, `buyerId=eq.${profileId}&status=in.(${PURCHASE_SLOT_STATUSES})`, 'id,status');
+    return rows.length;
+  } catch (e) { return 0; }
+}
+async function getBuyerPricing(profileId) {
+  const pricing = await getPricing();
+  const purchasesMade = await buyerPurchaseCount(profileId);
+  const purchasesRemaining = Math.max(0, pricing.buyerFreePurchases - purchasesMade);
+  return {
+    ...pricing,
+    buyerPurchaseCount: purchasesMade,
+    buyerPurchasesRemaining: purchasesRemaining,
+    buyerRate: purchasesRemaining > 0 ? 0 : pricing.buyerRate
+  };
+}
+
+function feeFor(price, rate) { return Math.round(Number(price || 0) * Number(rate || 0) / 100); }
+
+async function getDirectory() {
+  if (directoryCache && directoryCache.expiresAt > Date.now()) return directoryCache.value;
+  if (directoryLoad) return directoryLoad;
+  directoryLoad = (async () => {
+    const rows = await optionalFind(TABLES.institutions, 'active=eq.true&order=name.asc');
+    const institutions = rows.length ? rows.map(x => ({ ...x, campuses: Array.isArray(x.campuses) ? x.campuses : [] })) : STATIC_INSTITUTIONS;
+    const value = { country: 'Nigeria', states: NIGERIAN_STATES, institutions };
+    directoryCache = { value, expiresAt: Date.now() + DIRECTORY_CACHE_MS };
+    return value;
+  })().finally(() => { directoryLoad = null; });
+  return directoryLoad;
+}
+
+function makeReferralCode(name) {
+  const stem = String(name || 'CRI').replace(/[^a-zA-Z]/g, '').toUpperCase().slice(0, 5) || 'CRI';
+  return `${stem}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+const DEFAULT_NOTIFICATION_PREFERENCES = Object.freeze({
+  messages: true,
+  transactions: true,
+  offers: true,
+  newItems: true,
+  freeCorner: true,
+  needs: true,
+  rewards: true,
+  browser: false,
+  quietStart: '22:00',
+  quietEnd: '07:00'
+});
+const NOTIFICATION_PREFERENCE_BY_TYPE = {
+  message: 'messages',
+  messages: 'messages',
+  booking: 'transactions',
+  payment: 'transactions',
+  transaction: 'transactions',
+  withdrawal: 'transactions',
+  offer: 'offers',
+  new_item: 'newItems',
+  free_corner: 'freeCorner',
+  need_request: 'needs',
+  reward: 'rewards',
+  review: 'rewards',
+  ambassador: 'rewards'
+};
+const NOTIFICATION_COOLDOWN_MS = {
+  message: 10 * 60 * 1000,
+  new_item: 30 * 60 * 1000,
+  reward: 15 * 60 * 1000,
+  need_request: 10 * 60 * 1000
+};
+const notificationPreferenceCache = new Map();
+let notificationTableAvailable = null;
+
+function boolPreference(value, fallback) {
+  if (typeof value === 'boolean') return value;
+  if (value === 'true' || value === '1' || value === 1) return true;
+  if (value === 'false' || value === '0' || value === 0) return false;
+  return fallback;
+}
+function validQuietTime(value, fallback) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(value || '')) ? String(value) : fallback;
+}
+function normalizeNotificationPreferences(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const legacyMarketing = source.marketing;
+  return {
+    ...DEFAULT_NOTIFICATION_PREFERENCES,
+    messages: boolPreference(source.messages, DEFAULT_NOTIFICATION_PREFERENCES.messages),
+    transactions: boolPreference(source.transactions, DEFAULT_NOTIFICATION_PREFERENCES.transactions),
+    offers: boolPreference(source.offers, DEFAULT_NOTIFICATION_PREFERENCES.offers),
+    newItems: boolPreference(source.newItems, legacyMarketing === undefined ? DEFAULT_NOTIFICATION_PREFERENCES.newItems : boolPreference(legacyMarketing, true)),
+    freeCorner: boolPreference(source.freeCorner, DEFAULT_NOTIFICATION_PREFERENCES.freeCorner),
+    needs: boolPreference(source.needs, DEFAULT_NOTIFICATION_PREFERENCES.needs),
+    rewards: boolPreference(source.rewards, DEFAULT_NOTIFICATION_PREFERENCES.rewards),
+    browser: boolPreference(source.browser, DEFAULT_NOTIFICATION_PREFERENCES.browser),
+    quietStart: validQuietTime(source.quietStart, DEFAULT_NOTIFICATION_PREFERENCES.quietStart),
+    quietEnd: validQuietTime(source.quietEnd, DEFAULT_NOTIFICATION_PREFERENCES.quietEnd)
+  };
+}
+function sanitizeNotificationPreferences(value, existing = {}) {
+  const source = value && typeof value === 'object' ? value : {};
+  const current = normalizeNotificationPreferences(existing);
+  return normalizeNotificationPreferences({
+    ...current,
+    ...source,
+    messages: source.messages === undefined ? current.messages : boolPreference(source.messages, current.messages),
+    transactions: source.transactions === undefined ? current.transactions : boolPreference(source.transactions, current.transactions),
+    offers: source.offers === undefined ? current.offers : boolPreference(source.offers, current.offers),
+    newItems: source.newItems === undefined ? current.newItems : boolPreference(source.newItems, current.newItems),
+    freeCorner: source.freeCorner === undefined ? current.freeCorner : boolPreference(source.freeCorner, current.freeCorner),
+    needs: source.needs === undefined ? current.needs : boolPreference(source.needs, current.needs),
+    rewards: source.rewards === undefined ? current.rewards : boolPreference(source.rewards, current.rewards),
+    browser: source.browser === undefined ? current.browser : boolPreference(source.browser, current.browser),
+    quietStart: validQuietTime(source.quietStart, current.quietStart),
+    quietEnd: validQuietTime(source.quietEnd, current.quietEnd)
+  });
+}
+function notificationPreferenceKey(type) { return NOTIFICATION_PREFERENCE_BY_TYPE[type] || null; }
+function missingNotificationTable(err) {
+  return !!err && (err.supabaseCode === 'PGRST205' || /PGRST205|relation .*notifications.* does not exist|Could not find the table ['\"]?public\.notifications/i.test(String(err.supabaseBody || err.message || '')));
+}
+async function notificationFind(filter = '', select = '*') {
+  if (notificationTableAvailable === false) return [];
+  try {
+    const rows = await dbFind(TABLES.notifications, filter, select);
+    notificationTableAvailable = true;
+    return rows;
+  } catch (e) {
+    if (missingNotificationTable(e)) {
+      notificationTableAvailable = false;
+      if (!notificationFind.warned) { console.warn('Notifications are unavailable until the notifications migration is applied.'); notificationFind.warned = true; }
+      return [];
+    }
+    console.warn('Notification read skipped:', e.message);
+    return [];
+  }
+}
+async function notificationInsert(body) {
+  if (notificationTableAvailable === false) return [];
+  try {
+    const rows = await dbInsert(TABLES.notifications, body);
+    notificationTableAvailable = true;
+    return rows;
+  } catch (e) {
+    if (missingNotificationTable(e)) {
+      notificationTableAvailable = false;
+      if (!notificationInsert.warned) { console.warn('Notifications are unavailable until the notifications migration is applied.'); notificationInsert.warned = true; }
+    } else console.warn('Notification insert skipped:', e.message);
+    return [];
+  }
+}
+async function notificationUpdate(filter, body) {
+  if (notificationTableAvailable === false) return [];
+  try {
+    const rows = await dbUpdate(TABLES.notifications, filter, body);
+    notificationTableAvailable = true;
+    return rows;
+  } catch (e) {
+    if (missingNotificationTable(e)) notificationTableAvailable = false;
+    else console.warn('Notification update skipped:', e.message);
+    return [];
+  }
+}
+async function notificationPreferencesFor(profileId, supplied) {
+  if (supplied !== undefined) return normalizeNotificationPreferences(supplied);
+  const key = String(profileId || '');
+  const hit = notificationPreferenceCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.value;
+  try {
+    const profile = await dbFindOne(TABLES.profiles, `id=eq.${profileId}`, 'id,notification_preferences');
+    const value = normalizeNotificationPreferences(profile && profile.notificationPreferences);
+    notificationPreferenceCache.set(key, { value, expiresAt: Date.now() + 60 * 1000 });
+    return value;
+  } catch (e) {
+    return normalizeNotificationPreferences();
+  }
+}
+function invalidateNotificationPreferences(profileId) {
+  if (profileId) notificationPreferenceCache.delete(String(profileId));
+}
+function notificationDigestBody(items) {
+  const clean = (items || []).map(x => String(x.title || '').replace(/[<>]/g, '').slice(0, 70)).filter(Boolean);
+  if (clean.length <= 1) return clean[0] ? `“${clean[0]}” is now available near you.` : 'A new item is now available near you.';
+  const shown = clean.slice(0, 3).map(x => `“${x}”`).join(', ');
+  return `${clean.length} new items are available near you: ${shown}${clean.length > 3 ? ' and more.' : '.'}`;
+}
+
+async function notify(profileId, type, title, body, data = {}, options = {}) {
+  if (!profileId) return [];
+  try {
+    const prefs = await notificationPreferencesFor(profileId, options.preferences);
+    const preferenceKey = notificationPreferenceKey(type);
+    // Security/account notices without a category cannot be muted. All ordinary
+    // activity categories respect the user's notification choices.
+    if (preferenceKey && prefs[preferenceKey] === false) return [];
+    const nowIso = new Date().toISOString();
+    const recordData = { ...(data || {}) };
+    const dedupeKey = recordData.dedupeKey || null;
+    const cooldownMs = Math.max(0, Number(recordData.cooldownMs || NOTIFICATION_COOLDOWN_MS[type] || 0));
+    delete recordData.cooldownMs;
+    if (dedupeKey && cooldownMs) {
+      const since = new Date(Date.now() - cooldownMs).toISOString();
+      const recent = await notificationFind(`profileId=eq.${encodeURIComponent(profileId)}&type=eq.${encodeURIComponent(type)}&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=12`, 'id,title,body,data,read,created_at');
+      const existing = recent.find(row => row.data && row.data.dedupeKey === dedupeKey);
+      if (existing && !existing.read) {
+        if (recordData.digest && recordData.item) {
+          const previousItems = Array.isArray(existing.data.items) ? existing.data.items : [];
+          const items = previousItems.concat([recordData.item]).filter((item, index, all) => item && item.id && all.findIndex(x => x.id === item.id) === index).slice(-8);
+          recordData.items = items;
+          recordData.item = items[items.length - 1];
+          return notificationUpdate(`id=eq.${existing.id}&profileId=eq.${encodeURIComponent(profileId)}`, {
+            title: items.length > 1 ? 'New items near you' : String(title || '').slice(0, 120),
+            body: notificationDigestBody(items), data: recordData, read: false, createdAt: nowIso
+          });
+        }
+        // One unread message/transaction notice is enough inside the cooldown;
+        // the notification center still contains the conversation itself.
+        return [existing];
+      }
+    }
+    return notificationInsert({
+      profileId, type, title: String(title || '').slice(0, 120),
+      body: String(body || '').slice(0, 500), data: recordData,
+      read: false, createdAt: nowIso
+    });
+  } catch (e) {
+    console.warn('Notification skipped:', e.message);
+    return [];
+  }
+}
+
+function sameNotificationLocation(item, profile) {
+  const state = String(item.state || '').trim().toLowerCase();
+  const institution = String(item.institution || '').trim().toLowerCase();
+  const campus = String(item.campus || '').trim().toLowerCase();
+  const userState = String(profile.state || '').trim().toLowerCase();
+  const userInstitution = String(profile.institution || '').trim().toLowerCase();
+  const userCampus = String(profile.campus || '').trim().toLowerCase();
+  if (campus) return !!userCampus && userCampus === campus && (!institution || !userInstitution || userInstitution === institution);
+  if (institution) return !!userInstitution && userInstitution === institution;
+  if (state) return !!userState && userState === state;
+  return false;
+}
+async function notifyNewItem(item, sellerId) {
+  if (!item || !item.id || !item.state && !item.institution && !item.campus) return;
+  try {
+    let profiles;
+    try {
+      profiles = await dbFind(TABLES.profiles, 'role=eq.user&limit=1000', 'id,state,institution,campus,notification_preferences');
+    } catch (e) {
+      // Do not broadcast to everyone when the nationwide profile columns are
+      // missing. The location migration is what makes low-noise nearby alerts safe.
+      return;
+    }
+    const keyPart = [item.state, item.institution, item.campus].filter(Boolean).join('|').toLowerCase().replace(/[^a-z0-9|]+/g, '-');
+    const itemType = item.listingType === 'free' ? 'Free Corner item' : 'item';
+    const recipients = profiles.filter(profile => profile.id !== sellerId && sameNotificationLocation(item, profile)).slice(0, 100);
+    for (const profile of recipients) {
+      await notify(profile.id, 'new_item', `New ${itemType} near you`, `“${titleForNotification(item.title)}” is now available near you.`, {
+        dedupeKey: `nearby:${keyPart}`, cooldownMs: NOTIFICATION_COOLDOWN_MS.new_item, digest: true,
+        item: { id: item.id, title: titleForNotification(item.title) }
+      }, { preferences: profile.notificationPreferences });
+    }
+  } catch (e) { console.warn('Nearby item notifications skipped:', e.message); }
+}
+async function notifyAdmins(type, title, body, data = {}) {
+  try {
+    const admins = await dbFind(TABLES.profiles, 'role=eq.admin&limit=50', 'id,notification_preferences');
+    for (const admin of admins) await notify(admin.id, type, title, body, data, { preferences: admin.notificationPreferences });
+  } catch (e) { console.warn('Admin notification skipped:', e.message); }
+}
+
+async function getRewardPolicy() {
+  try {
+    const row = await dbFindOne(TABLES.settings, 'key=eq.reward_policy');
+    if (row && row.value) return {
+      signup: Number(row.value.signup ?? 5), referral: Number(row.value.referral ?? 10),
+      completedSale: Number(row.value.completedSale ?? 10), freeCorner: Number(row.value.freeCorner ?? 3)
+    };
+  } catch (e) {}
+  return { signup: 5, referral: 10, completedSale: 10, freeCorner: 3 };
+}
+
+async function rewardAdd(profileId, points, type, note, referralEventId = null) {
+  points = Math.max(0, Math.floor(Number(points) || 0));
+  if (!profileId || !points) return false;
+  const rows = await optionalInsert(TABLES.rewardLedger, {
+    profileId, points, type, note: String(note || '').slice(0, 180), referralEventId,
+    createdAt: new Date().toISOString()
+  });
+  if (!rows.length) return false;
+  const profile = await optionalFindOne(TABLES.profiles, `id=eq.${profileId}`);
+  if (profile) await optionalUpdate(TABLES.profiles, `id=eq.${profileId}`, { pointsBalance: Number(profile.pointsBalance || 0) + points, updatedAt: new Date().toISOString() });
+  return true;
+}
+
+function safeMeetupLocation(value) {
+  const location = String(value || '').trim().replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').slice(0, 200);
+  if (!location) return '';
+  const residential = /(house\s*(number|no\.?|#)?|home\s*address|flat\s*(number|no\.?|#)?|apartment|apt\.?|unit\s*(number|no\.?|#)?|room\s*(number|no\.?|#)?|plot\s*(number|no\.?|#)?|hostel\s*(room|block|number|no\.?|#)?)/i;
+  const numberedStreet = /\b\d+\s+[a-z0-9'’-]+(?:\s+[a-z0-9'’-]+){0,4}\s+(street|st\.?|road|rd\.?|avenue|ave\.?|close|lane|crescent|drive|dr\.?)\b/i;
+  if (residential.test(location) || numberedStreet.test(location)) return null;
+  return location;
+}
+function titleForNotification(value) { return String(value || 'listing').replace(/[<>]/g, '').slice(0, 90); }
+function nairaForServer(value) { return '₦' + Number(value || 0).toLocaleString('en-NG'); }
 
 /* ---------------- configured administrator ---------------- */
 async function ensureConfiguredAdmin() {
@@ -439,27 +898,104 @@ async function ensureConfiguredAdmin() {
 /* ---------------- public shapes ---------------- */
 async function publicUser(u, full) {
   if (!u) return null;
-  const base = { id: u.id, name: u.name, avatar: u.avatar || null, createdAt: u.createdAt, role: u.role || 'user' };
-  if (full) { base.email = u.email; base.bio = u.bio || ''; base.phone = u.phone || ''; }
+  // Location is intentionally limited to broad campus discovery fields. Precise
+  // GPS data remains VICX/admin-only and is never included in public profiles.
+  const base = {
+    id: u.id, name: u.name, avatar: u.avatar || null, createdAt: u.createdAt,
+    role: u.role || 'user', verified: !!u.verified,
+    verificationStatus: u.verificationStatus || (u.verified ? 'verified' : 'unverified'),
+    state: u.state || '', institution: u.institution || '', campus: u.campus || ''
+  };
+  if (full) {
+    base.email = u.email; base.bio = u.bio || ''; base.phone = u.phone || '';
+    base.preferredLocation = u.preferredLocation || '';
+    base.referralCode = u.referralCode || null;
+    base.pointsBalance = Number(u.pointsBalance || 0);
+    base.notificationPreferences = normalizeNotificationPreferences(u.notificationPreferences);
+  }
   return base;
 }
-async function itemOut(it) {
-  const seller = await dbFindOne(TABLES.profiles, `id=eq.${it.sellerId}`);
-  const buyerCommission = Math.round(it.price * 0.05);
-  const sellerCommission = Math.round(it.price * 0.05);
-  const booking = it.status === 'booked'
-    ? await dbFindOne(TABLES.bookings, `itemId=eq.${it.id}&status=in.(active,paid,delivered,overdue,refund_requested)`) : null;
-  const totalBuyerPays = it.price + buyerCommission;
-  const sellerReceives = it.price - sellerCommission;
+function sellerRateForItem(it, pricing) {
+  if ((it.listingType || 'sale') === 'free') return 0;
+  const stored = Number(it.commissionRate);
+  if (!Number.isFinite(stored)) return pricing.sellerRate;
+  // Available rows may still carry 3%/5% from an older deployment. They have
+  // not been charged yet, so all new bookings use the fixed 2.5% policy. A
+  // booked or sold row retains its stored historical rate for display/audit.
+  if (it.status === 'available') return pricing.sellerRate;
+  return stored;
+}
+
+const profileCache = new Map();
+async function cachedProfile(profileId) {
+  if (!profileId) return null;
+  const key = String(profileId);
+  const hit = profileCache.get(key);
+  if (hit && hit.expiresAt && hit.expiresAt > Date.now()) return hit.value;
+  if (hit && hit.promise) return hit.promise;
+  const promise = dbFindOne(TABLES.profiles, `id=eq.${profileId}`).then(value => {
+    profileCache.set(key, { value, expiresAt: Date.now() + 60 * 1000 });
+    return value;
+  }).catch(error => {
+    profileCache.delete(key);
+    throw error;
+  });
+  profileCache.set(key, { promise });
+  if (profileCache.size > 1000) profileCache.delete(profileCache.keys().next().value);
+  return promise;
+}
+
+async function itemOut(it, viewer = null, viewerPricing = null, knownBooking = undefined, lean = false) {
+  const sellerPromise = cachedProfile(it.sellerId);
+  const pricingPromise = getPricing();
+  const buyerPolicyPromise = viewer
+    ? (viewerPricing ? Promise.resolve(viewerPricing) : getBuyerPricing(viewer.id))
+    : pricingPromise.then(pricing => ({ ...pricing, buyerRate: 0, buyerPurchaseCount: null, buyerPurchasesRemaining: pricing.buyerFreePurchases }));
+  const [seller, pricing, buyerPolicy] = await Promise.all([sellerPromise, pricingPromise, buyerPolicyPromise]);
+  const listingType = it.listingType || 'sale';
+  const isFree = listingType === 'free';
+  const sellerRate = sellerRateForItem(it, pricing);
+  const buyerRate = isFree ? 0 : buyerPolicy.buyerRate;
+  const calculatedBuyerCommission = feeFor(it.price, buyerRate);
+  const calculatedSellerCommission = feeFor(it.price, sellerRate);
+  const booking = knownBooking !== undefined
+    ? knownBooking
+    : it.status === 'booked'
+      ? await dbFindOne(TABLES.bookings, `itemId=eq.${it.id}&status=in.(active,paid,delivered,overdue,refund_requested)`)
+      : null;
+  // Once an item is booked, the booking is the source of truth. Never
+  // recalculate its display from the buyer's now-current tier or the seller's
+  // now-current policy; historical and new fee splits remain auditable.
+  const buyerCommission = booking ? Number(booking.buyerCommission ?? booking.commission ?? Math.round(Number(it.price || 0) * 0.05)) : calculatedBuyerCommission;
+  const sellerCommission = booking ? Number(booking.sellerCommission ?? Math.round(Number(it.price || 0) * 0.05)) : calculatedSellerCommission;
+  const totalBuyerPays = booking ? Number(booking.total ?? (Number(it.price || 0) + buyerCommission)) : Number(it.price || 0) + buyerCommission;
+  const sellerReceives = Number(it.price || 0) - sellerCommission;
+  const buyerCommissionRate = booking && Number(it.price || 0) ? Number((buyerCommission * 100 / Number(it.price)).toFixed(2)) : buyerRate;
+  const sellerCommissionRate = booking && Number(it.price || 0) ? Number((sellerCommission * 100 / Number(it.price)).toFixed(2)) : sellerRate;
+  // Bank/payment instructions are private transaction data. The item list and
+  // public detail response must never expose them before a booking exists.
+  const { paymentNote, ...safeItem } = it;
+  const responseItem = lean && Array.isArray(safeItem.photos)
+    ? { ...safeItem, photos: safeItem.photos.slice(0, 1), videoUrl: undefined }
+    : safeItem;
   return {
-    ...it,
-    // Keep the clear split fields and the legacy aliases used by the SPA.
+    ...responseItem,
+    commissionRate: sellerCommissionRate,
+    listingType,
+    isFree,
     buyerCommission,
     sellerCommission,
+    buyerCommissionRate,
+    sellerCommissionRate,
     commission: buyerCommission,
     totalBuyerPays,
     total: totalBuyerPays,
     sellerReceives,
+    buyerPolicyKnown: !!viewer,
+    buyerPurchasesMade: buyerPolicy.buyerPurchaseCount,
+    buyerPurchasesRemaining: buyerPolicy.buyerPurchasesRemaining,
+    buyerFreePurchases: pricing.buyerFreePurchases,
+    buyerRateAfterFree: pricing.buyerRate,
     seller: await publicUser(seller),
     bookingId: booking ? booking.id : null,
     bookedExpiresAt: booking ? booking.expiresAt : null
@@ -467,18 +1003,24 @@ async function itemOut(it) {
 }
 
 async function bookingOut(b) {
-  const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
-  const buyer = await dbFindOne(TABLES.profiles, `id=eq.${b.buyerId}`);
-  const seller = await dbFindOne(TABLES.profiles, `id=eq.${b.sellerId}`);
+  const [item, buyer, seller] = await Promise.all([
+    dbFindOne(TABLES.items, `id=eq.${b.itemId}`),
+    cachedProfile(b.buyerId),
+    cachedProfile(b.sellerId)
+  ]);
+  // Existing bookings retain their stored historical split. New bookings always
+  // write both fields explicitly, so no old transaction is silently repriced.
   const commission = Number(b.commission ?? b.buyerCommission ?? Math.round(Number(b.price || 0) * 0.05));
   const total = Number(b.total ?? (Number(b.price || 0) + commission));
+  const sellerCommission = Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05));
   const expiresAtMs = b.expiresAt ? new Date(b.expiresAt).getTime() : 0;
   return {
     ...b,
     commission,
     buyerCommission: Number(b.buyerCommission ?? commission),
-    sellerCommission: Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05)),
-    sellerReceives: Number(b.price || 0) - Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05)),
+    buyerPurchaseNumber: b.buyerPurchaseNumber == null ? null : Number(b.buyerPurchaseNumber),
+    sellerCommission,
+    sellerReceives: Number(b.price || 0) - sellerCommission,
     total,
     itemTitle: item ? item.title : 'Removed item',
     itemPhotos: item && Array.isArray(item.photos) ? item.photos : [],
@@ -518,31 +1060,67 @@ async function handleApi(req, res, pathname, query) {
     const name = String(b.name || '').trim().slice(0, 60);
     const email = String(b.email || '').trim().toLowerCase().slice(0, 120);
     const password = String(b.password || '');
+    const state = String(b.state || '').trim().slice(0, 60);
+    const institution = String(b.institution || '').trim().slice(0, 160);
+    const campus = String(b.campus || '').trim().slice(0, 120);
+    const preferredLocation = safeMeetupLocation(b.preferredLocation || '') || '';
+    const referralCode = String(b.referralCode || '').trim().toUpperCase().slice(0, 40);
+    if (await rejectBlacklisted(req, email)) return fail(res, 403, 'This device or network is blocked for marketplace safety.');
     if (name.length < 2) return fail(res, 400, 'Please enter your full name.');
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return fail(res, 400, 'Please enter a valid email address.');
     if (password.length < 8) return fail(res, 400, 'Password must be at least 8 characters.');
     if (b.tnc !== true) return fail(res, 400, 'You must agree to the Terms & Conditions.');
     const existing = await dbFindOne(TABLES.profiles, `email=eq.${encodeURIComponent(email)}`);
     if (existing) return fail(res, 409, 'An account with this email already exists.');
+    const referrer = referralCode
+      ? await optionalFindOne(TABLES.profiles, `referralCode=eq.${encodeURIComponent(referralCode)}`)
+      : null;
+    if (referralCode && !referrer) return fail(res, 400, 'That referral code is not recognised.');
     const { salt, hash } = hashPassword(password);
     const nowIso = new Date().toISOString();
-    const inserted = await dbInsert(TABLES.profiles, {
+    let generatedCode = makeReferralCode(name);
+    // A random code is overwhelmingly unique; retry once if a very rare collision
+    // is reported by the unique index.
+    const profileBody = {
       name, email, passwordHash: hash, passwordSalt: salt, role: 'user', bio: '', phone: '', avatar: null,
+      country: 'Nigeria', state, institution, campus, preferredLocation,
+      referralCode: generatedCode, referredBy: referrer ? referrer.id : null,
       tncVersion: TNC_VERSION, tncAgreedAt: nowIso,
-      flagged: false,
+      flagged: false, pointsBalance: 0,
       walletBalance: 0, location: null,
       createdAt: nowIso, updatedAt: nowIso
-    });
+    };
+    let inserted;
+    try { inserted = await dbInsert(TABLES.profiles, profileBody); }
+    catch (e) {
+      generatedCode = makeReferralCode(name + Date.now());
+      profileBody.referralCode = generatedCode;
+      inserted = await dbInsert(TABLES.profiles, profileBody);
+    }
     const user = inserted[0];
     await logVicx(user.id, email, 'signup', req);
+    const policy = await getRewardPolicy();
+    await rewardAdd(user.id, policy.signup, 'signup', 'Welcome points');
+    if (referrer && referrer.id !== user.id) {
+      const eventRows = await optionalInsert(TABLES.referralEvents, {
+        referrerId: referrer.id, referredId: user.id, event: 'signup', points: policy.referral,
+        status: 'approved', createdAt: nowIso
+      });
+      if (eventRows.length) {
+        await rewardAdd(referrer.id, policy.referral, 'referral_signup', `Referral signup — ${name}`, eventRows[0].id);
+        await notify(referrer.id, 'reward', 'Referral joined', `${name} joined CRI Campus Thrift Hub with your referral code.`, { referredId: user.id });
+      }
+    }
     const token = await createSession(user.id);
-    res.setHeader('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${isHttps(req) ? '; Secure' : ''}`);
-    return ok(res, { user: await publicUser(user, true) });
+    res.setHeader('Set-Cookie', sessionCookie(token, req));
+    const freshUser = await dbFindOne(TABLES.profiles, `id=eq.${user.id}`);
+    return ok(res, { user: await publicUser(freshUser || user, true), sessionToken: token });
   }
 
   if (pathname === '/api/auth/signin' && method === 'POST') {
     const b = await readBody(req);
     const email = String(b.email || '').trim().toLowerCase();
+    if (await rejectBlacklisted(req, email)) return fail(res, 403, 'This device or network is blocked for marketplace safety.');
     const user = await dbFindOne(TABLES.profiles, `email=eq.${encodeURIComponent(email)}`);
     if (user && user.suspended) return fail(res, 403, 'This account has been suspended.');
     if (user && user.lockUntil && new Date(user.lockUntil) > new Date()) {
@@ -550,6 +1128,7 @@ async function handleApi(req, res, pathname, query) {
       return fail(res, 429, `Locked for ${mins} more minute(s).`);
     }
     if (!user || !verifyPassword(b.password, user.passwordSalt, user.passwordHash)) {
+      try { await logVicx(user ? user.id : null, email || 'unknown', 'signin_failed', req, user ? 'Wrong password' : 'Unknown email'); } catch (e) {}
       if (user) {
         const failCount = (user.failCount || 0) + 1;
         const update = { failCount, updatedAt: new Date().toISOString() };
@@ -561,15 +1140,15 @@ async function handleApi(req, res, pathname, query) {
     await dbUpdate(TABLES.profiles, `id=eq.${user.id}`, { failCount: 0, lockUntil: null, updatedAt: new Date().toISOString() });
     await logVicx(user.id, user.email, 'signin', req);
     const token = await createSession(user.id);
-    res.setHeader('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${isHttps(req) ? '; Secure' : ''}`);
-    return ok(res, { user: await publicUser(user, true) });
+    res.setHeader('Set-Cookie', sessionCookie(token, req));
+    return ok(res, { user: await publicUser(user, true), sessionToken: token });
   }
 
   if (pathname === '/api/auth/signout' && method === 'POST') {
     if (me) await logVicx(me.id, me.email, 'signout', req);
-    const token = parseCookies(req)[COOKIE];
+    const token = requestSessionToken(req);
     if (token) await dbDelete(TABLES.sessions, `token=eq.${token}`);
-    res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+    res.setHeader('Set-Cookie', sessionCookie('', req, 0));
     return ok(res, { ok: true });
   }
 
@@ -584,7 +1163,7 @@ async function handleApi(req, res, pathname, query) {
     await dbDelete(TABLES.items, `sellerId=eq.${me.id}`);
     await dbDelete(TABLES.sessions, `profileId=eq.${me.id}`);
     await dbDelete(TABLES.profiles, `id=eq.${me.id}`);
-    res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+    res.setHeader('Set-Cookie', sessionCookie('', req, 0));
     return ok(res, { ok: true });
   }
 
@@ -592,48 +1171,108 @@ async function handleApi(req, res, pathname, query) {
     return ok(res, { user: me ? await publicUser(me, true) : null, admin: !!(me && me.role === 'admin') });
   }
 
-  /* ---- settings & stats ---- */
+  /* ---- settings, directory & stats ---- */
   if (pathname === '/api/settings' && method === 'GET') {
-    return ok(res, { commissionRate: 5, categories: CATEGORIES, conditions: CONDITIONS, paystackEnabled: !!PAYSTACK_SECRET_KEY });
+    const [pricing, buyer] = await Promise.all([
+      getPricing(),
+      me ? getBuyerPricing(me.id) : Promise.resolve(null)
+    ]);
+    return ok(res, {
+      commissionRate: pricing.sellerRate,
+      buyerCommissionRate: buyer ? buyer.buyerRate : 0,
+      buyerRateAfterFree: pricing.buyerRate,
+      buyerFreePurchases: pricing.buyerFreePurchases,
+      buyerPurchasesMade: buyer ? buyer.buyerPurchaseCount : null,
+      buyerPurchasesRemaining: buyer ? buyer.buyerPurchasesRemaining : pricing.buyerFreePurchases,
+      sellerCommissionRate: pricing.sellerRate, categories: CATEGORIES,
+      conditions: CONDITIONS, paystackEnabled: !!PAYSTACK_SECRET_KEY,
+      support: SUPPORT_CONTACT,
+      listingTypes: ['sale', 'deal', 'clearance', 'free']
+    });
+  }
+  if (pathname === '/api/directory' && method === 'GET') {
+    return ok(res, await getDirectory());
   }
   if (pathname === '/api/stats' && method === 'GET') {
-    const available = await dbFind(TABLES.items, `status=eq.available`);
+    const [available, booked, students, sold, pricing] = await Promise.all([
+      dbFind(TABLES.items, `status=eq.available`, 'id,state,institution'),
+      dbFind(TABLES.items, `status=eq.booked`, 'id'),
+      dbFind(TABLES.profiles, `role=eq.user`, 'id'),
+      dbFind(TABLES.items, `status=eq.sold`, 'id'),
+      getPricing()
+    ]);
+    const states = new Set(available.map(i => i.state).filter(Boolean));
+    const institutions = new Set(available.map(i => i.institution).filter(Boolean));
     return ok(res, {
-      items: available.length,
-      booked: (await dbFind(TABLES.items, `status=eq.booked`)).length,
-      students: (await dbFind(TABLES.profiles, `role=eq.user`)).length,
-      sold: (await dbFind(TABLES.items, `status=eq.sold`)).length,
-      commissionRate: 5
+      items: available.length, booked: booked.length, students: students.length, sold: sold.length,
+      states: states.size, institutions: institutions.size,
+      commissionRate: pricing.sellerRate, buyerCommissionRate: 0,
+      buyerRateAfterFree: pricing.buyerRate, buyerFreePurchases: pricing.buyerFreePurchases,
+      sellerCommissionRate: pricing.sellerRate
     });
+  }
+
+  /* ---- notifications ---- */
+  if (pathname === '/api/notifications' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const requestedLimit = Math.min(80, Math.max(1, Number(query.get('limit')) || 50));
+    const rows = await notificationFind(`profileId=eq.${encodeURIComponent(me.id)}&order=created_at.desc&limit=${requestedLimit}`);
+    return ok(res, { notifications: rows, unread: rows.filter(x => !x.read).length, preferences: normalizeNotificationPreferences(me.notificationPreferences) });
+  }
+  if (pathname === '/api/notifications/read' && method === 'PATCH') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const filter = b.id ? `id=eq.${encodeURIComponent(b.id)}&profileId=eq.${encodeURIComponent(me.id)}` : `profileId=eq.${encodeURIComponent(me.id)}&read=eq.false`;
+    await notificationUpdate(filter, { read: true });
+    return ok(res, { ok: true });
   }
 
   /* ---- items ---- */
   if (pathname === '/api/items' && method === 'GET') {
     const featured = query.get('featured');
-    if (!me && !featured) return fail(res, 401, 'Please sign in.');
+    // Browsing approved, lean listings is public. Authentication remains required
+    // for posting, booking, messaging, offers and all private item actions.
     const search = (query.get('search') || '').toLowerCase().trim();
     const category = query.get('category') || '';
     const condition = query.get('condition') || '';
+    const listingType = query.get('listingType') || '';
+    const state = query.get('state') || '';
+    const institution = query.get('institution') || '';
+    const campus = query.get('campus') || '';
+    const minPriceParam = query.get('minPrice');
+    const maxPriceParam = query.get('maxPrice');
+    const minPrice = minPriceParam == null || minPriceParam === '' ? null : Number(minPriceParam);
+    const maxPrice = maxPriceParam == null || maxPriceParam === '' ? null : Number(maxPriceParam);
     const mine = query.get('mine') === '1';
     const includeSold = query.get('includeSold') === '1';
     const sort = query.get('sort') || 'newest';
     // Sellers must still see their own booked and sold items in My listings.
     // The public market only receives available items.
-    let list = mine && me
-      ? await dbFind(TABLES.items, `sellerId=eq.${me.id}&order=created_at.desc`)
-      : await dbFind(TABLES.items, `status=eq.available&order=created_at.desc`);
+    const listPromise = mine && me
+      ? dbFind(TABLES.items, `sellerId=eq.${me.id}&order=created_at.desc`)
+      : dbFind(TABLES.items, `status=eq.available&order=created_at.desc`);
+    let [list, viewerPricing] = await Promise.all([
+      listPromise,
+      me ? getBuyerPricing(me.id) : Promise.resolve(null)
+    ]);
     if (featured) {
       list = list.slice(0, Number(featured) || 6);
-      return ok(res, { items: await Promise.all(list.map(itemOut)) });
+      return ok(res, { items: await Promise.all(list.map(item => itemOut(item, me, viewerPricing, undefined, true))) });
     }
     if (mine && me && !includeSold) list = list.filter(i => i.status !== 'sold');
     if (!mine) list = list.filter(i => i.status === 'available');
-    if (search) list = list.filter(i => (i.title + ' ' + i.description + ' ' + i.category).toLowerCase().includes(search));
+    if (search) list = list.filter(i => (i.title + ' ' + i.description + ' ' + i.category + ' ' + (i.state || '') + ' ' + (i.institution || '') + ' ' + (i.campus || '')).toLowerCase().includes(search));
     if (category && category !== 'All') list = list.filter(i => i.category === category);
     if (condition && condition !== 'All') list = list.filter(i => i.condition === condition);
+    if (listingType && listingType !== 'All') list = list.filter(i => (i.listingType || 'sale') === listingType);
+    if (state && state !== 'All') list = list.filter(i => i.state === state);
+    if (institution && institution !== 'All') list = list.filter(i => i.institution === institution);
+    if (campus && campus !== 'All') list = list.filter(i => i.campus === campus);
+    if (Number.isFinite(minPrice)) list = list.filter(i => Number(i.price || 0) >= minPrice);
+    if (Number.isFinite(maxPrice)) list = list.filter(i => Number(i.price || 0) <= maxPrice);
     if (sort === 'price-asc') list.sort((a, b) => a.price - b.price);
     else if (sort === 'price-desc') list.sort((a, b) => b.price - a.price);
-    return ok(res, { items: await Promise.all(list.map(itemOut)) });
+    return ok(res, { items: await Promise.all(list.map(item => itemOut(item, me, viewerPricing, undefined, true))) });
   }
 
   if (pathname === '/api/items' && method === 'POST') {
@@ -643,9 +1282,15 @@ async function handleApi(req, res, pathname, query) {
     const description = String(b.description || '').trim().slice(0, 1500);
     const category = CATEGORIES.includes(b.category) ? b.category : 'Other Items';
     const condition = CONDITIONS.includes(b.condition) ? b.condition : 'Fairly used';
-    const price = money(b.price);
+    const listingType = ['free', 'deal', 'clearance'].includes(b.listingType) ? b.listingType : 'sale';
+    const price = listingType === 'free' ? 0 : money(b.price);
+    const state = String(b.state || me.state || '').trim().slice(0, 60);
+    const institution = String(b.institution || me.institution || '').trim().slice(0, 160);
+    const campus = String(b.campus || me.campus || '').trim().slice(0, 120);
+    const collectionLocation = safeMeetupLocation(b.collectionLocation || me.preferredLocation || '');
+    if (collectionLocation === null) return fail(res, 400, 'Use a public campus landmark, not a house, flat or room address.');
     if (title.length < 3) return fail(res, 400, 'Give your item a clear title.');
-    if (price < 100) return fail(res, 400, 'Price must be at least ₦100.');
+    if (listingType === 'sale' && price < 100) return fail(res, 400, 'Price must be at least ₦100.');
     const photos = Array.isArray(b.photos) ? b.photos.slice(0, MAX_PHOTOS) : [];
     const savedPhotos = [];
     try { for (const p of photos) savedPhotos.push(await saveDataUrl(p, 'item-photos')); }
@@ -653,15 +1298,43 @@ async function handleApi(req, res, pathname, query) {
     let videoUrl = '';
     if (b.videoUrl) { try { videoUrl = await saveDataUrl(b.videoUrl, 'item-videos'); } catch (e) { return fail(res, 400, e.message); } }
     const nowIso = new Date().toISOString();
+    const pricing = await getPricing();
     const item = {
-      sellerId: me.id, title, description, category, condition,
-      price, commissionRate: 5, photos: savedPhotos, videoUrl,
+      sellerId: me.id, title, description, category, condition, listingType,
+      price, commissionRate: listingType === 'free' ? 0 : pricing.sellerRate,
+      originalPrice: b.originalPrice != null && listingType !== 'sale' ? money(b.originalPrice) : null,
+      photos: savedPhotos, videoUrl,
       paymentNote: String(b.paymentNote || '').trim().slice(0, 120),
+      state, institution, campus, collectionLocation: collectionLocation || '',
+      negotiable: listingType === 'sale' ? !!b.negotiable : false,
+      moderationStatus: 'approved', interestsCount: 0, viewsCount: 0,
       status: 'available', createdAt: nowIso, updatedAt: nowIso
     };
-    const inserted = await dbInsert(TABLES.items, item);
+    let inserted;
+    try {
+      inserted = await dbInsert(TABLES.items, item);
+    } catch (err) {
+      // The additive nationwide migration may not yet be applied to an older
+      // Supabase project. Keep normal sale posting functional with the original
+      // item columns while making the migration requirement explicit for newer
+      // listing types that the legacy schema cannot represent safely.
+      if (!isMissingSchemaColumnError(err)) throw err;
+      if (listingType !== 'sale') return fail(res, 503, 'This database still needs the CRI nationwide migration before Free Corner or special listings can be posted.');
+      console.warn('Nationwide item columns unavailable; using legacy sale insert until migration is applied.');
+      inserted = await dbInsert(TABLES.items, {
+        sellerId: me.id, title, description, category, condition, price,
+        // The pre-migration column is integer-typed; available listings still
+        // use the live 2.5% policy in sellerRateForItem before booking.
+        commissionRate: Math.round(pricing.sellerRate), photos: savedPhotos, videoUrl,
+        paymentNote: String(b.paymentNote || '').trim().slice(0, 120),
+        status: 'available', createdAt: nowIso, updatedAt: nowIso
+      });
+    }
     await logVicx(me.id, me.email, 'item_created', req);
-    return ok(res, { item: await itemOut(inserted[0]) });
+    // Nearby listing alerts run after publication and never block the seller's
+    // successful post. They are location-targeted and digest repeated uploads.
+    notifyNewItem({ ...item, ...(inserted[0] || {}), id: inserted[0]?.id }, me.id).catch(() => {});
+    return ok(res, { item: await itemOut(inserted[0], me, await getBuyerPricing(me.id)) });
   }
 
   if ((m = /^\/api\/items\/([\w-]+)$/.exec(pathname))) {
@@ -669,17 +1342,28 @@ async function handleApi(req, res, pathname, query) {
     if (!item) return fail(res, 404, 'Item not found.');
     if (method === 'GET') {
       if (!me) return fail(res, 401, 'Please sign in.');
-      const out = await itemOut(item);
-      const seller = await dbFindOne(TABLES.profiles, `id=eq.${item.sellerId}`);
-      if (seller) out.seller = { ...out.seller, phone: seller.phone || '' };
-      if (item.status === 'booked') {
-        const bk = await dbFindOne(TABLES.bookings, `itemId=eq.${item.id}&status=in.(active,paid,delivered,overdue,refund_requested)`);
-        if (bk) out.booking = {
-          id: bk.id, status: bk.status, expiresAt: bk.expiresAt, paidAt: bk.paidAt,
-          isMine: !!(me && bk.buyerId === me.id), isSeller: !!(me && bk.sellerId === me.id),
-          buyerName: (me && (me.id === bk.sellerId || me.id === bk.buyerId))
-            ? ((await dbFindOne(TABLES.profiles, `id=eq.${bk.buyerId}`)) || { name: 'Student' }).name
-            : null
+      const existingBookingPromise = item.status === 'booked'
+        ? dbFindOne(TABLES.bookings, `itemId=eq.${item.id}&status=in.(active,paid,delivered,overdue,refund_requested)`)
+        : Promise.resolve(null);
+      const [viewerPricing, seller, existingBooking] = await Promise.all([
+        getBuyerPricing(me.id),
+        cachedProfile(item.sellerId),
+        existingBookingPromise
+      ]);
+      const out = await itemOut(item, me, viewerPricing, existingBooking);
+      if (seller) {
+        const canSeePhone = seller.id === me.id || (existingBooking && existingBooking.buyerId === me.id && ['paid', 'delivered', 'overdue', 'refund_requested'].includes(existingBooking.status));
+        if (canSeePhone) out.seller = { ...out.seller, phone: seller.phone || '' };
+        const canSeePaymentNote = seller.id === me.id || (existingBooking && existingBooking.buyerId === me.id);
+        if (canSeePaymentNote) out.paymentNote = item.paymentNote || '';
+      }
+      if (existingBooking) {
+        const buyerForName = me && (me.id === existingBooking.sellerId || me.id === existingBooking.buyerId)
+          ? await cachedProfile(existingBooking.buyerId) : null;
+        out.booking = {
+          id: existingBooking.id, status: existingBooking.status, expiresAt: existingBooking.expiresAt, paidAt: existingBooking.paidAt,
+          isMine: !!(me && existingBooking.buyerId === me.id), isSeller: !!(me && existingBooking.sellerId === me.id),
+          buyerName: buyerForName ? buyerForName.name : null
         };
       }
       return ok(res, { item: out });
@@ -688,13 +1372,16 @@ async function handleApi(req, res, pathname, query) {
       if (!me) return fail(res, 401, 'Please sign in.');
       if (item.sellerId !== me.id && me.role !== 'admin') return fail(res, 403, 'Not your listing.');
       const b = await readBody(req);
-      if (b.price != null) { const price = money(b.price); if (price < 100) return fail(res, 400, 'Price must be at least ₦100.'); item.price = price; }
+      if (b.price != null) {
+        if (item.listingType === 'free') return fail(res, 400, 'Free Corner listings do not have a price.');
+        const price = money(b.price); if (price < 100) return fail(res, 400, 'Price must be at least ₦100.'); item.price = price;
+      }
       if (b.status === 'sold' || b.status === 'available') item.status = b.status;
       if (b.title) item.title = String(b.title).trim().slice(0, 90);
       if (typeof b.description === 'string') item.description = String(b.description).trim().slice(0, 1500);
       item.updatedAt = new Date().toISOString();
       await dbUpdate(TABLES.items, `id=eq.${item.id}`, item);
-      return ok(res, { item: await itemOut(item) });
+      return ok(res, { item: await itemOut(item, me, await getBuyerPricing(me.id)) });
     }
     if (method === 'DELETE') {
       if (!me) return fail(res, 401, 'Please sign in.');
@@ -702,6 +1389,257 @@ async function handleApi(req, res, pathname, query) {
       await dbDelete(TABLES.items, `id=eq.${item.id}`);
       return ok(res, { ok: true });
     }
+  }
+
+  /* ---- saves, Free Corner & I Need It ---- */
+  if (pathname === '/api/saves' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const rows = await optionalFind(TABLES.itemSaves, `profileId=eq.${me.id}&order=created_at.desc`);
+    return ok(res, { saves: rows });
+  }
+  if (pathname === '/api/saves' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
+    if (!item) return fail(res, 404, 'Item not found.');
+    const existing = await optionalFindOne(TABLES.itemSaves, `profileId=eq.${me.id}&itemId=eq.${item.id}`);
+    if (!existing) await optionalInsert(TABLES.itemSaves, { profileId: me.id, itemId: item.id, createdAt: new Date().toISOString() });
+    return ok(res, { ok: true, saved: true, itemId: item.id });
+  }
+  if ((m = /^\/api\/saves\/([\w-]+)$/.exec(pathname)) && method === 'DELETE') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    await optionalUpdate(TABLES.itemSaves, `profileId=eq.${me.id}&itemId=eq.${m[1]}`, { deletedAt: new Date().toISOString() });
+    try { await dbDelete(TABLES.itemSaves, `profileId=eq.${me.id}&itemId=eq.${m[1]}`); } catch (e) {}
+    return ok(res, { ok: true, saved: false });
+  }
+
+  if (pathname === '/api/free-corner' && method === 'GET') {
+    let list = await dbFind(TABLES.items, `status=eq.available&order=created_at.desc`);
+    list = list.filter(i => (i.listingType || 'sale') === 'free');
+    const search = (query.get('search') || '').toLowerCase().trim();
+    const state = query.get('state') || '';
+    const institution = query.get('institution') || '';
+    if (search) list = list.filter(i => `${i.title} ${i.description} ${i.state || ''} ${i.institution || ''} ${i.campus || ''}`.toLowerCase().includes(search));
+    if (state && state !== 'All') list = list.filter(i => i.state === state);
+    if (institution && institution !== 'All') list = list.filter(i => i.institution === institution);
+    return ok(res, { items: await Promise.all(list.map(item => itemOut(item, null, null, undefined, true))) });
+  }
+  if (pathname === '/api/free-interests' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const itemId = query.get('itemId');
+    if (itemId) {
+      const item = await dbFindOne(TABLES.items, `id=eq.${itemId}`);
+      if (!item || item.sellerId !== me.id) return fail(res, 403, 'Only the giver can view giveaway interests.');
+      const rows = await optionalFind(TABLES.freeInterests, `itemId=eq.${itemId}&order=created_at.asc`);
+      const interests = await Promise.all(rows.map(async x => ({ ...x, requester: await publicUser(await optionalFindOne(TABLES.profiles, `id=eq.${x.requesterId}`)) })));
+      return ok(res, { interests });
+    }
+    const rows = await optionalFind(TABLES.freeInterests, `requesterId=eq.${me.id}&order=created_at.desc`);
+    return ok(res, { interests: rows });
+  }
+  if (pathname === '/api/free-interests' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
+    if (!item || item.listingType !== 'free' || item.status !== 'available') return fail(res, 400, 'This free item is no longer available.');
+    if (item.sellerId === me.id) return fail(res, 400, 'You cannot request your own giveaway.');
+    const message = String(b.message || '').trim().slice(0, 500);
+    const existing = await optionalFindOne(TABLES.freeInterests, `itemId=eq.${item.id}&requesterId=eq.${me.id}`);
+    if (existing) return fail(res, 409, 'You have already expressed interest in this giveaway.');
+    const rows = await optionalInsert(TABLES.freeInterests, { itemId: item.id, requesterId: me.id, message, status: 'pending', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    if (!rows.length) return fail(res, 503, 'Free Corner is being prepared. Please try again shortly.');
+    await dbUpdate(TABLES.items, `id=eq.${item.id}`, { interestsCount: Number(item.interestsCount || 0) + 1, updatedAt: new Date().toISOString() });
+    await notify(item.sellerId, 'free_corner', 'New Free Corner interest', `${me.name} is interested in “${titleForNotification(item.title)}”.`, { itemId: item.id, interestId: rows[0].id });
+    return ok(res, { interest: rows[0] });
+  }
+  if ((m = /^\/api\/free-interests\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const interest = await optionalFindOne(TABLES.freeInterests, `id=eq.${m[1]}`);
+    if (!interest) return fail(res, 404, 'Interest not found.');
+    const item = await dbFindOne(TABLES.items, `id=eq.${interest.itemId}`);
+    if (!item) return fail(res, 404, 'Giveaway not found.');
+    const b = await readBody(req);
+    const action = String(b.action || '');
+    if (item.sellerId === me.id && ['selected', 'declined', 'collected'].includes(action)) {
+      if (action === 'selected') {
+        if (interest.status !== 'pending' || item.status !== 'available') return fail(res, 409, 'This giveaway already has a selected recipient or has been collected.');
+        const collectionLocation = safeMeetupLocation(b.collectionLocation || item.collectionLocation || '');
+        if (!collectionLocation) return fail(res, 400, 'Choose a public campus collection point, not a residential address.');
+        const locked = await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.available`, { status: 'booked', updatedAt: new Date().toISOString() });
+        if (!locked.length) return fail(res, 409, 'Another recipient was just selected.');
+        const selectedRows = await optionalUpdate(TABLES.freeInterests, `id=eq.${interest.id}&status=eq.pending`, { status: 'selected', collectionLocation, updatedAt: new Date().toISOString() });
+        if (!selectedRows.length) {
+          await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.booked`, { status: 'available', updatedAt: new Date().toISOString() });
+          return fail(res, 409, 'This interest is no longer pending.');
+        }
+        await optionalUpdate(TABLES.freeInterests, `itemId=eq.${item.id}&status=eq.pending&id=neq.${interest.id}`, { status: 'declined', updatedAt: new Date().toISOString() });
+        await notify(interest.requesterId, 'free_corner', 'You were selected for a giveaway', `You were selected for “${titleForNotification(item.title)}”. Agree a safe campus collection point with the giver.`, { itemId: item.id, interestId: interest.id });
+      } else if (action === 'declined') {
+        if (interest.status !== 'pending') return fail(res, 400, 'Only pending interests can be declined.');
+        await optionalUpdate(TABLES.freeInterests, `id=eq.${interest.id}&status=eq.pending`, { status: 'declined', updatedAt: new Date().toISOString() });
+      } else {
+        if (interest.status !== 'selected' || item.status !== 'booked') return fail(res, 400, 'This giveaway is not awaiting collection.');
+        await optionalUpdate(TABLES.freeInterests, `id=eq.${interest.id}&status=eq.selected`, { status: 'collected', updatedAt: new Date().toISOString() });
+        await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.booked`, { status: 'sold', updatedAt: new Date().toISOString() });
+        await notify(interest.requesterId, 'free_corner', 'Giveaway marked collected', `The giveaway “${titleForNotification(item.title)}” was marked as collected.`, { itemId: item.id, interestId: interest.id });
+      }
+      return ok(res, { interest: await optionalFindOne(TABLES.freeInterests, `id=eq.${interest.id}`) });
+    }
+    if (interest.requesterId === me.id && action === 'cancel' && ['pending', 'selected'].includes(interest.status)) {
+      await optionalUpdate(TABLES.freeInterests, `id=eq.${interest.id}`, { status: 'cancelled', updatedAt: new Date().toISOString() });
+      if (interest.status === 'selected' && item.status === 'booked') await dbUpdate(TABLES.items, `id=eq.${item.id}`, { status: 'available', updatedAt: new Date().toISOString() });
+      return ok(res, { ok: true });
+    }
+    return fail(res, 403, 'You cannot change this interest.');
+  }
+
+  if (pathname === '/api/need-requests' && method === 'GET') {
+    const mineOnly = query.get('mine') === '1';
+    if (mineOnly && !me) return fail(res, 401, 'Please sign in.');
+    const filter = mineOnly ? `requesterId=eq.${me.id}&order=created_at.desc` : `status=eq.open&expiresAt=gt.${encodeURIComponent(new Date().toISOString())}&order=created_at.desc`;
+    const rows = await optionalFind(TABLES.needRequests, filter);
+    const result = await Promise.all(rows.map(async row => {
+      const requester = await optionalFindOne(TABLES.profiles, `id=eq.${row.requesterId}`);
+      return { ...row, requester: await publicUser(requester) };
+    }));
+    return ok(res, { requests: result });
+  }
+  if (pathname === '/api/need-requests' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const title = String(b.title || '').trim().slice(0, 100);
+    const description = String(b.description || '').trim().slice(0, 800);
+    const maxBudget = money(b.maxBudget);
+    const preferredLocation = safeMeetupLocation(b.preferredLocation || me.preferredLocation || '');
+    if (title.length < 3) return fail(res, 400, 'Describe what you need.');
+    if (preferredLocation === null) return fail(res, 400, 'Use a public campus landmark, not a house, flat or room address.');
+    const expiresAt = new Date(Date.now() + Math.min(90, Math.max(1, Number(b.days) || 30)) * 86400000).toISOString();
+    const rows = await optionalInsert(TABLES.needRequests, {
+      requesterId: me.id, title, description, maxBudget,
+      state: String(b.state || me.state || '').trim().slice(0, 60),
+      institution: String(b.institution || me.institution || '').trim().slice(0, 160),
+      campus: String(b.campus || me.campus || '').trim().slice(0, 120),
+      preferredLocation: preferredLocation || '', status: 'open', expiresAt,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    });
+    if (!rows.length) return fail(res, 503, 'I Need It is being prepared. Please try again shortly.');
+    await logVicx(me.id, me.email, 'need_request_created', req);
+    return ok(res, { request: rows[0] });
+  }
+  if ((m = /^\/api\/need-requests\/([\w-]+)\/responses$/.exec(pathname)) && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const request = await optionalFindOne(TABLES.needRequests, `id=eq.${m[1]}`);
+    if (!request || request.status !== 'open') return fail(res, 400, 'This request is no longer open.');
+    if (request.requesterId === me.id) return fail(res, 400, 'You cannot respond to your own request.');
+    const b = await readBody(req);
+    let itemId = null;
+    if (b.itemId) {
+      const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
+      if (!item || item.sellerId !== me.id || item.status !== 'available') return fail(res, 400, 'That listing is not one of your available items.');
+      itemId = item.id;
+    }
+    const rows = await optionalInsert(TABLES.needResponses, { requestId: request.id, sellerId: me.id, itemId, message: String(b.message || '').trim().slice(0, 600), status: 'sent', createdAt: new Date().toISOString() });
+    if (!rows.length) return fail(res, 409, 'You have already responded to this request or the request is unavailable.');
+    await notify(request.requesterId, 'need_request', 'A seller responded to your request', `${me.name} responded to “${titleForNotification(request.title)}”.`, { requestId: request.id, responseId: rows[0].id });
+    return ok(res, { response: rows[0] });
+  }
+  if ((m = /^\/api\/need-responses\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const response = await optionalFindOne(TABLES.needResponses, `id=eq.${m[1]}`);
+    if (!response) return fail(res, 404, 'Response not found.');
+    const request = await optionalFindOne(TABLES.needRequests, `id=eq.${response.requestId}`);
+    if (!request || request.requesterId !== me.id) return fail(res, 403, 'Only the requester can choose a response.');
+    const action = String((await readBody(req)).action || '');
+    if (!['accepted', 'declined'].includes(action)) return fail(res, 400, 'Unknown response action.');
+    await optionalUpdate(TABLES.needResponses, `id=eq.${response.id}`, { status: action });
+    if (action === 'accepted') {
+      await optionalUpdate(TABLES.needRequests, `id=eq.${request.id}`, { status: 'fulfilled', updatedAt: new Date().toISOString() });
+      await notify(response.sellerId, 'need_request', 'Your response was accepted', `Your response to “${titleForNotification(request.title)}” was accepted. Continue in messages and use a safe campus meetup point.`, { requestId: request.id, responseId: response.id });
+    }
+    return ok(res, { ok: true });
+  }
+
+  /* ---- rewards ---- */
+  if (pathname === '/api/rewards' && method === 'GET') {
+    const catalog = await optionalFind(TABLES.rewardCatalog, 'active=eq.true&order=points_cost.asc');
+    if (!me) return ok(res, { catalog, signedIn: false });
+    const [ledger, referrals, redemptions] = await Promise.all([
+      optionalFind(TABLES.rewardLedger, `profileId=eq.${me.id}&order=created_at.desc&limit=50`),
+      optionalFind(TABLES.referralEvents, `referrerId=eq.${me.id}&order=created_at.desc&limit=50`),
+      optionalFind(TABLES.rewardRedemptions, `profileId=eq.${me.id}&order=created_at.desc&limit=30`)
+    ]);
+    const fresh = await optionalFindOne(TABLES.profiles, `id=eq.${me.id}`);
+    return ok(res, { catalog, ledger, referrals, redemptions, pointsBalance: Number(fresh?.pointsBalance ?? me.pointsBalance ?? 0), referralCode: fresh?.referralCode || me.referralCode || null, signedIn: true });
+  }
+  if (pathname === '/api/rewards/redeem' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const reward = await optionalFindOne(TABLES.rewardCatalog, `id=eq.${b.rewardId}&active=eq.true`);
+    if (!reward) return fail(res, 404, 'Reward not found.');
+    const profile = await optionalFindOne(TABLES.profiles, `id=eq.${me.id}`);
+    const balance = Number(profile?.pointsBalance || 0);
+    if (balance < Number(reward.pointsCost)) return fail(res, 400, 'Not enough points yet.');
+    if (reward.stock != null && Number(reward.stock) <= 0) return fail(res, 400, 'This reward is out of stock.');
+    const redemptionRows = await optionalInsert(TABLES.rewardRedemptions, { profileId: me.id, rewardId: reward.id, pointsCost: reward.pointsCost, status: 'pending', note: '', createdAt: new Date().toISOString() });
+    if (!redemptionRows.length) return fail(res, 503, 'Rewards are being prepared. Please try again shortly.');
+    const ledgerRows = await optionalInsert(TABLES.rewardLedger, { profileId: me.id, points: -Number(reward.pointsCost), type: 'redemption', note: `Redeemed: ${reward.name}`, createdAt: new Date().toISOString() });
+    if (!ledgerRows.length) return fail(res, 503, 'The redemption could not be completed.');
+    await optionalUpdate(TABLES.profiles, `id=eq.${me.id}`, { pointsBalance: balance - Number(reward.pointsCost), updatedAt: new Date().toISOString() });
+    if (reward.stock != null) await optionalUpdate(TABLES.rewardCatalog, `id=eq.${reward.id}`, { stock: Number(reward.stock) - 1 });
+    return ok(res, { redemption: redemptionRows[0], pointsBalance: balance - Number(reward.pointsCost) });
+  }
+
+  /* ---- campus ambassadors ---- */
+  if (pathname === '/api/ambassador' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const ambassador = await optionalFindOne(TABLES.ambassadors, `profileId=eq.${me.id}`);
+    const events = ambassador ? await optionalFind(TABLES.referralEvents, `referrerId=eq.${me.id}&order=created_at.desc&limit=100`) : [];
+    return ok(res, { ambassador, events });
+  }
+  if (pathname === '/api/ambassador' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const existing = await optionalFindOne(TABLES.ambassadors, `profileId=eq.${me.id}`);
+    if (existing) return fail(res, 409, 'You already have an ambassador application.');
+    const b = await readBody(req);
+    const institution = String(b.institution || me.institution || '').trim().slice(0, 160);
+    const campus = String(b.campus || me.campus || '').trim().slice(0, 120);
+    if (!institution || !campus) return fail(res, 400, 'Choose your institution and campus first.');
+    const code = `AMB-${String(institution).replace(/[^a-zA-Z]/g, '').slice(0, 5).toUpperCase() || 'CRI'}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const rows = await optionalInsert(TABLES.ambassadors, { profileId: me.id, institution, campus, code, status: 'pending', monthlyTarget: 0, notes: String(b.notes || '').trim().slice(0, 500), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    if (!rows.length) return fail(res, 503, 'Ambassador registration is being prepared. Please try again shortly.');
+    await notify(me.id, 'ambassador', 'Ambassador application received', 'The CRI team will review your campus ambassador application.', { ambassadorId: rows[0].id });
+    return ok(res, { ambassador: rows[0] });
+  }
+  if ((m = /^\/api\/admin\/ambassadors\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
+    if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
+    const b = await readBody(req);
+    const patch = { updatedAt: new Date().toISOString() };
+    if (['pending', 'active', 'suspended', 'inactive'].includes(b.status)) patch.status = b.status;
+    if (b.monthlyTarget != null) patch.monthlyTarget = Math.max(0, Math.floor(Number(b.monthlyTarget) || 0));
+    if (typeof b.notes === 'string') patch.notes = b.notes.slice(0, 500);
+    await optionalUpdate(TABLES.ambassadors, `id=eq.${m[1]}`, patch);
+    return ok(res, { ambassador: await optionalFindOne(TABLES.ambassadors, `id=eq.${m[1]}`) });
+  }
+
+  /* ---- completed-transaction reviews ---- */
+  if (pathname === '/api/reviews' && method === 'GET') {
+    const itemId = query.get('itemId');
+    const bookingId = query.get('bookingId');
+    let filter = itemId ? `itemId=eq.${itemId}` : '';
+    const rows = await optionalFind(TABLES.reviews, filter ? `${filter}&order=created_at.desc` : 'order=created_at.desc&limit=50');
+    return ok(res, { reviews: rows });
+  }
+  if (pathname === '/api/reviews' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const booking = await dbFindOne(TABLES.bookings, `id=eq.${b.bookingId}`);
+    if (!booking || booking.buyerId !== me.id || !['released', 'confirmed'].includes(booking.status)) return fail(res, 400, 'Reviews are available only after a completed transaction.');
+    const item = await dbFindOne(TABLES.items, `id=eq.${booking.itemId}`);
+    const rating = n => Math.min(5, Math.max(1, Math.floor(Number(b[n]) || 0)));
+    const rows = await optionalInsert(TABLES.reviews, { bookingId: booking.id, reviewerId: me.id, sellerId: booking.sellerId, itemId: booking.itemId, communication: rating('communication'), accuracy: rating('accuracy'), conditionRating: rating('conditionRating'), overall: rating('overall'), comment: String(b.comment || '').trim().slice(0, 800), createdAt: new Date().toISOString() });
+    if (!rows.length) return fail(res, 409, 'You have already reviewed this completed transaction.');
+    await notify(booking.sellerId, 'review', 'You received a review', `${me.name} reviewed your completed transaction.`, { bookingId: booking.id, reviewId: rows[0].id });
+    return ok(res, { review: rows[0] });
   }
 
   /* ---- users & profile ---- */
@@ -715,16 +1653,52 @@ async function handleApi(req, res, pathname, query) {
     if (!me) return fail(res, 401, 'Please sign in.');
     const b = await readBody(req);
     const update = { updatedAt: new Date().toISOString() };
+    const notificationPreferencesUpdate = b.notificationPreferences !== undefined
+      ? sanitizeNotificationPreferences(b.notificationPreferences, me.notificationPreferences)
+      : null;
+    if (notificationPreferencesUpdate) update.notificationPreferences = notificationPreferencesUpdate;
     if (b.name) update.name = String(b.name).trim().slice(0, 60);
     if (typeof b.bio === 'string') update.bio = String(b.bio).trim().slice(0, 300);
     if (typeof b.phone === 'string') update.phone = String(b.phone).trim().slice(0, 25);
+    if (typeof b.state === 'string') update.state = String(b.state).trim().slice(0, 60);
+    if (typeof b.institution === 'string') update.institution = String(b.institution).trim().slice(0, 160);
+    if (typeof b.campus === 'string') update.campus = String(b.campus).trim().slice(0, 120);
+    if (typeof b.preferredLocation === 'string') {
+      const preferredLocation = safeMeetupLocation(b.preferredLocation);
+      if (preferredLocation === null) return fail(res, 400, 'Use a public campus landmark, not a house, flat or room address.');
+      update.preferredLocation = preferredLocation;
+    }
     if (b.avatar !== undefined) {
       try { update.avatar = b.avatar ? await saveDataUrl(b.avatar, 'avatars') : null; }
       catch (e) { return fail(res, 400, e.message); }
     }
-    await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, update);
+    if (b.currentPassword || b.newPassword) {
+      if (!b.currentPassword || !b.newPassword || !verifyPassword(b.currentPassword, me.passwordSalt, me.passwordHash)) return fail(res, 400, 'Current password is incorrect.');
+      if (String(b.newPassword).length < 8) return fail(res, 400, 'New password must be at least 8 characters.');
+      const pass = hashPassword(String(b.newPassword));
+      update.passwordSalt = pass.salt; update.passwordHash = pass.hash;
+    }
+    try {
+      await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, update);
+    } catch (e) {
+      // Keep ordinary profile edits working on an older database, while clearly
+      // telling the client that notification controls need the additive column.
+      if (notificationPreferencesUpdate && isMissingSchemaColumnError(e)) {
+        delete update.notificationPreferences;
+        await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, update);
+        const updatedWithoutPreferences = await dbFindOne(TABLES.profiles, `id=eq.${me.id}`);
+        return ok(res, {
+          user: await publicUser(updatedWithoutPreferences, true),
+          notificationPreferences: notificationPreferencesUpdate,
+          notificationPreferencesSaved: false,
+          warning: 'Notification controls need the latest CRI database migration.'
+        });
+      }
+      throw e;
+    }
+    invalidateNotificationPreferences(me.id);
     const updated = await dbFindOne(TABLES.profiles, `id=eq.${me.id}`);
-    return ok(res, { user: await publicUser(updated, true) });
+    return ok(res, { user: await publicUser(updated, true), notificationPreferencesSaved: !!notificationPreferencesUpdate });
   }
 
   /* ---- messages ---- */
@@ -766,7 +1740,78 @@ async function handleApi(req, res, pathname, query) {
     let itemId = null;
     if (b.itemId && await dbFindOne(TABLES.items, `id=eq.${b.itemId}`)) itemId = b.itemId;
     const msg = await dbInsert(TABLES.messages, { fromId: me.id, toId: to.id, itemId, body, createdAt: new Date().toISOString(), read: false });
+    await notify(to.id, 'message', `New message from ${String(me.name || 'a student').slice(0, 60)}`, body, {
+      messageId: msg[0]?.id, fromId: me.id, itemId,
+      dedupeKey: `message-thread:${me.id}`, cooldownMs: NOTIFICATION_COOLDOWN_MS.message
+    });
     return ok(res, { message: msg[0] });
+  }
+
+  /* ---- offers / negotiation ---- */
+  if (pathname === '/api/offers' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const rows = await optionalFind(TABLES.offers, `or=(buyer_id.eq.${me.id},seller_id.eq.${me.id})&order=created_at.desc`);
+    const offers = await Promise.all(rows.map(async offer => {
+      const item = await dbFindOne(TABLES.items, `id=eq.${offer.itemId}`);
+      const buyer = await dbFindOne(TABLES.profiles, `id=eq.${offer.buyerId}`);
+      const seller = await dbFindOne(TABLES.profiles, `id=eq.${offer.sellerId}`);
+      return { ...offer, itemTitle: item?.title || 'Removed item', itemPhotos: item?.photos || [], buyer: await publicUser(buyer), seller: await publicUser(seller) };
+    }));
+    return ok(res, { offers });
+  }
+  if (pathname === '/api/offers' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
+    const amount = money(b.amount);
+    if (!item || item.status !== 'available' || item.listingType === 'free') return fail(res, 400, 'This item is not available for an offer.');
+    if (item.sellerId === me.id) return fail(res, 400, 'You cannot offer on your own listing.');
+    if (item.listingType === 'free') return fail(res, 400, 'Free Corner uses the interest workflow.');
+    if (amount < 100 || amount > Number(item.price || 0)) return fail(res, 400, 'Offer must be between ₦100 and the listed price.');
+    const existing = await optionalFindOne(TABLES.offers, `itemId=eq.${item.id}&buyerId=eq.${me.id}&status=eq.pending`);
+    if (existing) return fail(res, 409, 'You already have a pending offer on this item.');
+    const rows = await optionalInsert(TABLES.offers, { itemId: item.id, buyerId: me.id, sellerId: item.sellerId, amount, message: String(b.message || '').trim().slice(0, 500), status: 'pending', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    if (!rows.length) return fail(res, 503, 'Offers are being prepared. Please try again shortly.');
+    await notify(item.sellerId, 'offer', 'New offer on your listing', `${me.name} offered ${nairaForServer(amount)} for “${titleForNotification(item.title)}”.`, { offerId: rows[0].id, itemId: item.id });
+    return ok(res, { offer: rows[0] });
+  }
+  if ((m = /^\/api\/offers\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const offer = await optionalFindOne(TABLES.offers, `id=eq.${m[1]}`);
+    if (!offer) return fail(res, 404, 'Offer not found.');
+    const action = String((await readBody(req)).action || '');
+    if (action === 'cancel' && offer.buyerId === me.id && offer.status === 'pending') {
+      await optionalUpdate(TABLES.offers, `id=eq.${offer.id}`, { status: 'cancelled', updatedAt: new Date().toISOString() });
+      return ok(res, { ok: true });
+    }
+    if (!['accept', 'decline'].includes(action) || offer.sellerId !== me.id || offer.status !== 'pending') return fail(res, 403, 'You cannot change this offer.');
+    if (action === 'decline') {
+      await optionalUpdate(TABLES.offers, `id=eq.${offer.id}`, { status: 'declined', updatedAt: new Date().toISOString() });
+      await notify(offer.buyerId, 'offer', 'Offer declined', 'The seller declined your offer. You can browse other listings.', { offerId: offer.id });
+      return ok(res, { offer: await optionalFindOne(TABLES.offers, `id=eq.${offer.id}`) });
+    }
+    const item = await dbFindOne(TABLES.items, `id=eq.${offer.itemId}`);
+    if (!item || item.status !== 'available') return fail(res, 400, 'The listing is no longer available.');
+    const pricing = await getPricing();
+    const buyerPolicy = await getBuyerPricing(offer.buyerId);
+    const buyerCommission = feeFor(offer.amount, buyerPolicy.buyerRate);
+    const sellerCommission = feeFor(offer.amount, sellerRateForItem(item, pricing));
+    const nowIso = new Date().toISOString();
+    const locked = await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.available`, { status: 'booked', price: offer.amount, updatedAt: nowIso });
+    if (!locked.length) return fail(res, 409, 'The listing was just booked by someone else.');
+    let bookingRows;
+    const offerBooking = { itemId: item.id, buyerId: offer.buyerId, sellerId: item.sellerId, offerId: offer.id, price: offer.amount, commission: buyerCommission, buyerCommission, sellerCommission, total: offer.amount + buyerCommission, status: 'active', createdAt: nowIso, expiresAt: new Date(Date.now() + BOOKING_MS).toISOString(), paidAt: null, updatedAt: nowIso };
+    if (await supportsBookingPurchaseNumber()) offerBooking.buyerPurchaseNumber = buyerPolicy.buyerPurchaseCount + 1;
+    try {
+      bookingRows = await dbInsert(TABLES.bookings, offerBooking);
+    } catch (e) {
+      await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.booked`, { status: 'available', price: item.price, updatedAt: new Date().toISOString() });
+      throw e;
+    }
+    await optionalUpdate(TABLES.offers, `id=eq.${offer.id}`, { status: 'accepted', updatedAt: nowIso });
+    await optionalUpdate(TABLES.offers, `itemId=eq.${item.id}&status=eq.pending&id=neq.${offer.id}`, { status: 'declined', updatedAt: nowIso });
+    await notify(offer.buyerId, 'offer', 'Your offer was accepted', `Your offer for “${titleForNotification(item.title)}” was accepted. Complete payment within 24 hours.`, { offerId: offer.id, bookingId: bookingRows[0]?.id, itemId: item.id });
+    return ok(res, { offer: await optionalFindOne(TABLES.offers, `id=eq.${offer.id}`), booking: bookingRows[0] });
   }
 
   /* ---- Paystack checkout (optional until PAYSTACK_SECRET_KEY is added) ---- */
@@ -809,7 +1854,9 @@ async function handleApi(req, res, pathname, query) {
       }
       if (booking.status === 'active') {
         const paidAt = new Date();
-        await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'paid', paidAt: paidAt.toISOString(), deliveryDeadline: new Date(paidAt.getTime() + 24 * 3600 * 1000).toISOString(), updatedAt: paidAt.toISOString() });
+          await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'paid', paidAt: paidAt.toISOString(), deliveryDeadline: new Date(paidAt.getTime() + 24 * 3600 * 1000).toISOString(), updatedAt: paidAt.toISOString() });
+        await notify(booking.sellerId, 'payment', 'Payment received in escrow', 'The buyer completed payment for your listing. Provide safe delivery details and mark the item delivered when ready.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `payment:${booking.id}` });
+        await notify(booking.buyerId, 'payment', 'Payment received', 'Your payment was verified and is protected in CRI escrow until you confirm receipt.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `payment-buyer:${booking.id}` });
         await logVicx(me.id, me.email, 'payment_verified', req, `Paystack ${reference}`);
       }
       return ok(res, { ok: true, booking: await bookingOut(await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`)) });
@@ -844,18 +1891,30 @@ async function handleApi(req, res, pathname, query) {
     if (!item) return fail(res, 404, 'Item not found.');
     if (item.sellerId === me.id) return fail(res, 400, 'Your own listing.');
     if (item.status !== 'available') return fail(res, 400, 'Not available.');
-    const buyerCommission = Math.round(item.price * 0.05);
-    const sellerCommission = Math.round(item.price * 0.05);
-    const total = item.price + buyerCommission;
+    if ((item.listingType || 'sale') === 'free') return fail(res, 400, 'Free Corner items use the interest and collection workflow.');
+    const pricing = await getPricing();
+    const buyerPolicy = await getBuyerPricing(me.id);
+    const buyerCommission = item.listingType === 'free' ? 0 : feeFor(item.price, buyerPolicy.buyerRate);
+    const sellerCommission = item.listingType === 'free' ? 0 : feeFor(item.price, sellerRateForItem(item, pricing));
+    const total = Number(item.price || 0) + buyerCommission;
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + BOOKING_MS).toISOString();
     const booking = {
       itemId: item.id, buyerId: me.id, sellerId: item.sellerId,
-      price: item.price, buyerCommission, sellerCommission, total,
+      price: item.price, commission: buyerCommission, buyerCommission, sellerCommission, total,
       status: 'active', createdAt: nowIso, expiresAt, paidAt: null, updatedAt: nowIso
     };
-    const inserted = await dbInsert(TABLES.bookings, booking);
-    await dbUpdate(TABLES.items, `id=eq.${item.id}`, { status: 'booked', updatedAt: nowIso });
+    if (await supportsBookingPurchaseNumber()) booking.buyerPurchaseNumber = buyerPolicy.buyerPurchaseCount + 1;
+    const locked = await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.available`, { status: 'booked', updatedAt: nowIso });
+    if (!locked.length) return fail(res, 409, 'This item was just booked by someone else.');
+    let inserted;
+    try { inserted = await dbInsert(TABLES.bookings, booking); }
+    catch (e) {
+      await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.booked`, { status: 'available', updatedAt: new Date().toISOString() });
+      throw e;
+    }
+    await notify(item.sellerId, 'booking', 'Someone booked your listing', `${me.name} booked “${titleForNotification(item.title)}”. Payment is still due within 24 hours.`, { bookingId: inserted[0]?.id, itemId: item.id, dedupeKey: `booking:${inserted[0]?.id}` });
+    await notify(me.id, 'booking', 'Your booking is confirmed', `“${titleForNotification(item.title)}” is reserved for you. Complete payment within 24 hours.`, { bookingId: inserted[0]?.id, itemId: item.id, dedupeKey: `booking-buyer:${inserted[0]?.id}` });
     await logVicx(me.id, me.email, 'booking_created', req);
     return ok(res, { booking: inserted[0] });
   }
@@ -878,19 +1937,25 @@ async function handleApi(req, res, pathname, query) {
         deliveryDeadline: new Date(paidAt.getTime() + 24 * 3600 * 1000).toISOString(),
         updatedAt: paidAt.toISOString()
       });
+      await notify(booking.sellerId, 'payment', 'Payment received in escrow', 'The buyer recorded payment for your listing. Provide safe delivery details and mark the item delivered when ready.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `payment:${booking.id}` });
+      await notify(booking.buyerId, 'payment', 'Payment recorded', 'Your payment is marked as protected in CRI escrow until you confirm receipt.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `payment-buyer:${booking.id}` });
     } else if (action === 'provide_delivery_details' && isSeller && (booking.status === 'paid' || booking.status === 'overdue')) {
       const phone = String(body.phone || '').trim().slice(0, 25);
       const time = String(body.time || '').trim().slice(0, 80);
-      const location = String(body.location || '').trim().slice(0, 200);
-      if (!phone || !time || !location) return fail(res, 400, 'Phone, delivery time and location are required.');
+      const location = safeMeetupLocation(body.location || '');
+      if (!phone || !time || !location) return fail(res, 400, 'Phone, delivery time and a safe public-campus location are required.');
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, {
         deliveryDetails: { phone, time, location, providedAt: new Date().toISOString() },
         updatedAt: new Date().toISOString()
       });
+      await notify(booking.buyerId, 'transaction', 'Delivery details shared', 'The seller shared a safe public-campus meetup plan. Review it in your booking before meeting.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `delivery-details:${booking.id}` });
     } else if (action === 'delivered' && isSeller && (booking.status === 'paid' || booking.status === 'overdue')) {
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'delivered', deliveredAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+      await notify(booking.buyerId, 'transaction', 'Seller marked the item delivered', 'Inspect the item and confirm receipt only when you are satisfied.', { bookingId: booking.id });
     } else if (action === 'request_refund' && isBuyer && (booking.status === 'overdue' || (booking.status === 'paid' && booking.paidAt && Date.now() - new Date(booking.paidAt).getTime() >= 24 * 3600 * 1000))) {
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'refund_requested', refundRequestedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+      await notify(booking.sellerId, 'transaction', 'Buyer requested a refund', 'The buyer requested an administrator-authorized refund because delivery is overdue. Keep any evidence and respond in Messages.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `refund-requested-seller:${booking.id}` });
+      await notifyAdmins('transaction', 'Refund request needs review', `A buyer requested a refund for booking ${booking.id}.`, { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `refund-requested-admin:${booking.id}` });
     } else if (action === 'release' && isBuyer && (booking.status === 'paid' || booking.status === 'delivered')) {
       await releaseEscrow(booking.id, 'buyer_confirmed');
       const sellerForLog = await dbFindOne(TABLES.profiles, `id=eq.${booking.sellerId}`);
@@ -899,9 +1964,11 @@ async function handleApi(req, res, pathname, query) {
       if (booking.status === 'paid') await refundEscrow(booking.id, 'buyer cancelled');
       else await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'cancelled', closedAt: new Date().toISOString() });
       if (item) await dbUpdate(TABLES.items, `id=eq.${item.id}`, { status: 'available', updatedAt: new Date().toISOString() });
+      await notify(booking.sellerId, 'transaction', 'Booking cancelled', 'The buyer cancelled the booking. Your listing is available again.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `booking-cancelled-seller:${booking.id}` });
     } else if (action === 'decline' && isSeller && booking.status === 'active') {
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'declined', closedAt: new Date().toISOString() });
       if (item) await dbUpdate(TABLES.items, `id=eq.${item.id}`, { status: 'available', updatedAt: new Date().toISOString() });
+      await notify(booking.buyerId, 'transaction', 'Booking declined', 'The seller declined this booking. Your payment was not taken; you can browse other listings.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `booking-declined-buyer:${booking.id}` });
     } else {
       return fail(res, 400, 'Action not allowed.');
     }
@@ -925,14 +1992,25 @@ async function handleApi(req, res, pathname, query) {
     if (statement.length < 10) return fail(res, 400, 'Describe what happened (10+ chars).');
     const accused = await dbFindOne(TABLES.profiles, `id=eq.${booking.sellerId}`);
     const item = await dbFindOne(TABLES.items, `id=eq.${booking.itemId}`);
+    const accusedEvents = await dbFind(TABLES.vicxEvents, `profileId=eq.${booking.sellerId}&order=at.asc&limit=500`);
+    const communication = await dbFind(TABLES.messages, `itemId=eq.${booking.itemId}&or=(and(from_id.eq.${booking.sellerId},to_id.eq.${booking.buyerId}),and(from_id.eq.${booking.buyerId},to_id.eq.${booking.sellerId}))&order=created_at.asc&limit=500`);
+    const sellerIps = [...new Set(accusedEvents.map(x => x.ip).filter(Boolean))];
+    const sellerDevices = [...new Set(accusedEvents.map(x => x.device).filter(Boolean))];
+    const sellerDeviceIds = [...new Set(accusedEvents.map(x => x.deviceId).filter(Boolean))];
+    const ipLocationRows = await Promise.all(sellerIps.map(ip => dbFindOne(TABLES.ipLocations, `ip=eq.${encodeURIComponent(ip)}`)));
+    const ipLocations = Object.fromEntries(sellerIps.map((ip, i) => [ip, ipLocationRows[i]]).filter(([, row]) => row));
+    const sellerMessages = communication.filter(x => x.fromId === booking.sellerId);
+    const buyerMessages = communication.filter(x => x.fromId === booking.buyerId);
     const evidence = {
       accusedName: accused ? accused.name : 'Deleted account',
       accusedEmail: accused ? accused.email : 'unknown',
       accusedPhone: accused ? (accused.phone || '') : '',
       accusedSuspended: accused ? !!accused.suspended : false,
-      ips: [clientIp(req)], devices: [parseDevice(req.headers['user-agent'])], deviceIds: [deviceId(req)].filter(Boolean),
-      ipLocations: {}, linkedAccounts: [], gpsLocation: null, lastSellerMessageAt: null,
-      messagesFromSeller: 0, messagesFromBuyer: 0
+      accusedTncVersion: accused ? (accused.tncVersion || null) : null,
+      ips: sellerIps, devices: sellerDevices, deviceIds: sellerDeviceIds,
+      ipLocations, linkedAccounts: [], gpsLocation: accused ? (accused.location || null) : null,
+      lastSellerMessageAt: sellerMessages.length ? sellerMessages[sellerMessages.length - 1].createdAt : null,
+      messagesFromSeller: sellerMessages.length, messagesFromBuyer: buyerMessages.length
     };
     const insertedCases = await dbInsert(TABLES.fraudCases, {
       bookingId: booking.id, reporterId: me.id, accusedId: booking.sellerId,
@@ -952,6 +2030,21 @@ async function handleApi(req, res, pathname, query) {
     return ok(res, { cases });
   }
 
+  if ((m = /^\/api\/fraud-cases\/([\w-]+)$/.exec(pathname)) && method === 'GET') {
+    if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
+    const kase = await dbFindOne(TABLES.fraudCases, `id=eq.${m[1]}`);
+    if (!kase) return fail(res, 404, 'Case not found.');
+    const evidence = await dbFindOne(TABLES.fraudCaseEvidence, `caseId=eq.${kase.id}`);
+    const reporter = kase.reporterId ? await dbFindOne(TABLES.profiles, `id=eq.${kase.reporterId}`) : null;
+    const accused = kase.accusedId ? await dbFindOne(TABLES.profiles, `id=eq.${kase.accusedId}`) : null;
+    const ev = evidence || { ips: [], devices: [], deviceIds: [], ipLocations: {}, linkedAccounts: [], messagesFromSeller: 0, messagesFromBuyer: 0, lastSellerMessageAt: null, gpsLocation: null, accusedName: accused?.name || 'Deleted account', accusedEmail: accused?.email || 'unknown', accusedPhone: accused?.phone || '', accusedSuspended: !accused };
+    const ips = Array.isArray(ev.ips) ? ev.ips : [];
+    const locationRows = await Promise.all(ips.map(ip => dbFindOne(TABLES.ipLocations, `ip=eq.${encodeURIComponent(ip)}`)));
+    const ipLocations = { ...(ev.ipLocations || {}) };
+    ips.forEach((ip, i) => { if (locationRows[i]) ipLocations[ip] = locationRows[i]; });
+    return ok(res, { case: { ...kase, evidence: ev }, reporter: reporter ? await publicUser(reporter, true) : null, accusedNowLocation: accused?.location || null, ipLocations });
+  }
+
   if ((m = /^\/api\/fraud-cases\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
     const kase = await dbFindOne(TABLES.fraudCases, `id=eq.${m[1]}`);
@@ -960,9 +2053,20 @@ async function handleApi(req, res, pathname, query) {
     if (action === 'confirm_fraud') {
       await dbUpdate(TABLES.fraudCases, `id=eq.${kase.id}`, { status: 'confirmed', resolvedAt: new Date().toISOString(), resolution: 'Confirmed fraud' });
       const booking = await dbFindOne(TABLES.bookings, `id=eq.${kase.bookingId}`);
-      if (booking && (booking.status === 'paid' || booking.status === 'delivered')) await refundEscrow(booking.id, `fraud case ${kase.id}`);
+      if (booking && (booking.status === 'paid' || booking.status === 'delivered')) await refundEscrow(booking.id, `fraud case ${kase.id}`, me.id);
       const accused = await dbFindOne(TABLES.profiles, `id=eq.${kase.accusedId}`);
       if (accused) await dbUpdate(TABLES.profiles, `id=eq.${kase.accusedId}`, { suspended: true });
+      const accusedEvents = kase.accusedId ? await dbFind(TABLES.vicxEvents, `profileId=eq.${kase.accusedId}&limit=500`) : [];
+      const storedEvidence = await optionalFindOne(TABLES.fraudCaseEvidence, `caseId=eq.${kase.id}`);
+      const identities = new Map();
+      for (const event of accusedEvents) {
+        if (event.ip) identities.set('ip:' + event.ip, { kind: 'ip', value: event.ip });
+        if (event.deviceId) identities.set('device:' + event.deviceId, { kind: 'device', value: event.deviceId });
+      }
+      for (const ip of (storedEvidence?.ips || [])) identities.set('ip:' + ip, { kind: 'ip', value: ip });
+      for (const deviceId of (storedEvidence?.deviceIds || [])) identities.set('device:' + deviceId, { kind: 'device', value: deviceId });
+      await Promise.all([...identities.values()].map(identity => optionalInsert(TABLES.blacklist, { ...identity, reason: `Confirmed fraud case ${kase.id}`, caseId: kase.id, createdAt: new Date().toISOString() })));
+      await logVicx(kase.accusedId, accused?.email || 'unknown', 'account_suspended', req, `Confirmed fraud case ${kase.id}; identities blacklisted`);
     } else if (action === 'dismiss') {
       await dbUpdate(TABLES.fraudCases, `id=eq.${kase.id}`, { status: 'dismissed', resolvedAt: new Date().toISOString(), resolution: 'Dismissed' });
     } else if (action === 'resolve') {
@@ -983,7 +2087,7 @@ async function handleApi(req, res, pathname, query) {
     const body = await readBody(req);
     if (body.action === 'authorize_refund') {
       if (!['overdue', 'refund_requested'].includes(booking.status)) return fail(res, 400, 'This booking is not awaiting an authorized refund.');
-      await refundEscrow(booking.id, 'administrator authorized non-delivery refund');
+      await refundEscrow(booking.id, 'administrator authorized non-delivery refund', me.id);
       await dbUpdate(TABLES.items, `id=eq.${booking.itemId}`, { status: 'available', updatedAt: new Date().toISOString() });
       await logVicx(booking.buyerId, (await dbFindOne(TABLES.profiles, `id=eq.${booking.buyerId}`))?.email || 'unknown', 'escrow_refunded', req, `Admin refund ${booking.id}`);
     } else if (body.action === 'deny_refund') {
@@ -1000,10 +2104,12 @@ async function handleApi(req, res, pathname, query) {
     if (!w) return fail(res, 404, 'Withdrawal not found.');
     const action = (await readBody(req)).action;
     if (action === 'mark_paid' && w.status === 'pending') {
-      await dbUpdate(TABLES.withdrawals, `id=eq.${w.id}`, { status: 'paid', processedAt: new Date().toISOString() });
+      await dbUpdate(TABLES.withdrawals, `id=eq.${w.id}`, { status: 'paid', processedAt: new Date().toISOString(), processedBy: me.id });
+      await notify(w.profileId, 'withdrawal', 'Withdrawal paid', `Your withdrawal of ${nairaForServer(w.amount)} has been marked as paid by CRI.`, { withdrawalId: w.id, dedupeKey: `withdrawal-paid:${w.id}` });
     } else if (action === 'deny' && w.status === 'pending') {
-      await dbUpdate(TABLES.withdrawals, `id=eq.${w.id}`, { status: 'denied', processedAt: new Date().toISOString() });
+      await dbUpdate(TABLES.withdrawals, `id=eq.${w.id}`, { status: 'denied', processedAt: new Date().toISOString(), processedBy: me.id });
       await ledgerAdd(w.profileId, 'withdrawal_denied', w.amount, 'Withdrawal denied');
+      await notify(w.profileId, 'withdrawal', 'Withdrawal needs attention', `Your withdrawal of ${nairaForServer(w.amount)} was denied and returned to your CRI wallet.`, { withdrawalId: w.id, dedupeKey: `withdrawal-denied:${w.id}` });
     } else {
       return fail(res, 400, 'Action not allowed.');
     }
@@ -1022,31 +2128,74 @@ async function handleApi(req, res, pathname, query) {
     return ok(res, { ok: true });
   }
 
+  /* ---- admin: nationwide directory ---- */
+  if (pathname === '/api/admin/institutions' && method === 'POST') {
+    if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
+    const b = await readBody(req);
+    const name = String(b.name || '').trim().slice(0, 180);
+    const state = String(b.state || '').trim().slice(0, 60);
+    const type = String(b.type || 'university').trim().slice(0, 40);
+    const campuses = Array.isArray(b.campuses) ? b.campuses.map(x => String(x).trim().slice(0, 120)).filter(Boolean).slice(0, 30) : [];
+    if (name.length < 3 || state.length < 2) return fail(res, 400, 'Institution name and state are required.');
+    const rows = await dbInsert(TABLES.institutions, { name, state, type, campuses, active: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    directoryCache = null;
+    return ok(res, { institution: rows[0] });
+  }
+  if ((m = /^\/api\/admin\/institutions\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
+    if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
+    const b = await readBody(req); const patch = { updatedAt: new Date().toISOString() };
+    if (typeof b.name === 'string') patch.name = b.name.trim().slice(0, 180);
+    if (typeof b.state === 'string') patch.state = b.state.trim().slice(0, 60);
+    if (typeof b.type === 'string') patch.type = b.type.trim().slice(0, 40);
+    if (Array.isArray(b.campuses)) patch.campuses = b.campuses.map(x => String(x).trim().slice(0, 120)).filter(Boolean).slice(0, 30);
+    if (b.active != null) patch.active = !!b.active;
+    const rows = await dbUpdate(TABLES.institutions, `id=eq.${m[1]}`, patch);
+    directoryCache = null;
+    return ok(res, { institution: rows[0] || await optionalFindOne(TABLES.institutions, `id=eq.${m[1]}`) });
+  }
+
   /* ---- admin: settings ---- */
   if (pathname === '/api/admin/settings' && method === 'PATCH') {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
     const b = await readBody(req);
-    const rate = money(b.commissionRate);
-    if (rate !== 5) return fail(res, 400, 'CRI Campus Thrift Hub uses a fixed 5% buyer and 5% seller commission split.');
-    await dbUpsert(TABLES.settings, { key: 'commission_rate', value: { rate: 5 }, updatedAt: new Date().toISOString() });
-    return ok(res, { commissionRate: 5 });
+    const requestedRate = b.sellerCommissionRate ?? b.commissionRate;
+    if (requestedRate != null && Number(requestedRate) !== DEFAULT_PRICING.sellerRate) {
+      return fail(res, 400, 'Seller commission is fixed at 2.5%. Buyer policy is first 3 purchases free, then 1%.');
+    }
+    const sellerRate = DEFAULT_PRICING.sellerRate;
+    await dbUpsert(TABLES.settings, { key: 'pricing', value: { buyerRate: DEFAULT_PRICING.buyerRate, sellerRate, buyerFreePurchases: DEFAULT_PRICING.buyerFreePurchases, currency: 'NGN' }, updatedAt: new Date().toISOString() });
+    await dbUpsert(TABLES.settings, { key: 'commission_rate', value: { rate: sellerRate }, updatedAt: new Date().toISOString() });
+    pricingCache = null;
+    return ok(res, { commissionRate: sellerRate, buyerCommissionRate: 0, buyerRateAfterFree: DEFAULT_PRICING.buyerRate, buyerFreePurchases: DEFAULT_PRICING.buyerFreePurchases, sellerCommissionRate: sellerRate });
   }
 
   /* ---- admin: data ---- */
   if (pathname === '/api/admin/data' && method === 'GET') {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
-    const users = await dbFind(TABLES.profiles, `order=created_at.desc`);
-    const items = await dbFind(TABLES.items, `order=created_at.desc`);
+    const [users, items, requests, ambassadors, rewardRedemptions, refundRows] = await Promise.all([
+      dbFind(TABLES.profiles, `order=created_at.desc`), dbFind(TABLES.items, `order=created_at.desc`),
+      optionalFind(TABLES.needRequests, `order=created_at.desc`), optionalFind(TABLES.ambassadors, `order=created_at.desc`),
+      optionalFind(TABLES.rewardRedemptions, `order=created_at.desc`), dbFind(TABLES.bookings, `status=in.(overdue,refund_requested)&order=created_at.desc`)
+    ]);
+    const refundRequests = await Promise.all(refundRows.map(async b => {
+      const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
+      const buyer = await dbFindOne(TABLES.profiles, `id=eq.${b.buyerId}`);
+      return { ...b, itemTitle: item?.title || 'Removed item', buyerName: buyer?.name || 'Deleted account', buyerEmail: buyer?.email || 'unknown', deliveryDetails: b.deliveryDetails || null };
+    }));
     return ok(res, {
       stats: {
-        users: users.length,
-        items: items.length,
+        users: users.length, items: items.length,
         available: items.filter(i => i.status === 'available').length,
         booked: items.filter(i => i.status === 'booked').length,
-        sold: items.filter(i => i.status === 'sold').length
+        sold: items.filter(i => i.status === 'sold').length,
+        freeCorner: items.filter(i => i.listingType === 'free').length,
+        openNeeds: requests.filter(r => r.status === 'open').length,
+        ambassadors: ambassadors.filter(a => a.status === 'active').length,
+        pendingRedemptions: rewardRedemptions.filter(r => r.status === 'pending').length,
+        commissionEarned: (await companyWallet()).ledger?.reduce((sum, x) => sum + (Number(x.amount) || 0), 0) || 0
       },
-      users: users.map(u => ({ id: u.id, name: u.name, email: u.email, role: u.role, suspended: u.suspended, createdAt: u.createdAt })),
-      items: await Promise.all(items.map(itemOut))
+      users: users.map(u => ({ id: u.id, name: u.name, email: u.email, role: u.role, suspended: u.suspended, state: u.state || '', institution: u.institution || '', createdAt: u.createdAt })),
+      items: await Promise.all(items.map(itemOut)), refundRequests, requests, ambassadors, rewardRedemptions
     });
   }
 
@@ -1081,14 +2230,16 @@ async function handleApi(req, res, pathname, query) {
     ]);
     const userMap = Object.fromEntries(users.map(u => [u.id, u]));
     const enrichedEvents = events.map(e => ({ ...e, userName: userMap[e.profileId]?.name || e.email || 'Deleted account' }));
-    const safeCases = cases.map(c => ({
-      ...c,
-      evidence: c.evidence || {
-        accusedName: userMap[c.accusedId]?.name || 'Deleted account',
-        accusedEmail: userMap[c.accusedId]?.email || 'unknown', accusedPhone: userMap[c.accusedId]?.phone || '',
-        accusedSuspended: !!userMap[c.accusedId]?.suspended, ips: [], devices: [], deviceIds: [], linkedAccounts: [],
-        ipLocations: {}, gpsLocation: null, lastSellerMessageAt: null, messagesFromSeller: 0, messagesFromBuyer: 0
-      }
+    const safeCases = await Promise.all(cases.map(async c => {
+      const storedEvidence = await optionalFindOne(TABLES.fraudCaseEvidence, `caseId=eq.${c.id}`);
+      const accused = c.accusedId ? userMap[c.accusedId] : null;
+      const evidence = storedEvidence || {
+        accusedName: accused?.name || 'Deleted account',
+        accusedEmail: accused?.email || 'unknown', accusedPhone: accused?.phone || '',
+        accusedSuspended: !accused || !!accused.suspended, ips: [], devices: [], deviceIds: [], linkedAccounts: [],
+        ipLocations: {}, gpsLocation: accused?.location || null, lastSellerMessageAt: null, messagesFromSeller: 0, messagesFromBuyer: 0
+      };
+      return { ...c, reporterName: userMap[c.reporterId]?.name || 'Deleted account', evidence };
     }));
     const financeLedger = (await companyWallet()).ledger || [];
     const financeWithdrawals = withdrawals.map(w => ({ ...w, userName: w.profileName, email: w.profileEmail }));
@@ -1150,8 +2301,8 @@ async function handleApi(req, res, pathname, query) {
     const w = await walletOf(me.id);
     if (amount > w.walletBalance) return fail(res, 400, 'Insufficient balance.');
     await ledgerAdd(me.id, 'withdrawal_requested', -amount, 'Withdrawal requested');
-    await dbUpdate(TABLES.profiles, `id=eq.${me.id}`, { walletBalance: w.walletBalance - amount, updatedAt: new Date().toISOString() });
     const inserted = await dbInsert(TABLES.withdrawals, { profileId: me.id, profileName: me.name, profileEmail: me.email, amount, status: 'pending', requestedAt: new Date().toISOString() });
+    await notify(me.id, 'withdrawal', 'Withdrawal request received', `Your withdrawal request for ${nairaForServer(amount)} is waiting for CRI review.`, { withdrawalId: inserted[0]?.id, dedupeKey: `withdrawal-requested:${inserted[0]?.id}` });
     await logVicx(me.id, me.email, 'withdrawal_requested', req, `Withdraw ₦${amount}`);
     return ok(res, { withdrawal: inserted[0], balance: w.walletBalance - amount });
   }
@@ -1162,23 +2313,65 @@ async function handleApi(req, res, pathname, query) {
 /* ---------------- static files ---------------- */
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2',
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
   '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8'
 };
 
-function serveFile(res, filePath) {
+const staticFileCache = new Map();
+const MAX_STATIC_CACHE_ENTRIES = 64;
+const MAX_STATIC_CACHE_BYTES = 8 * 1024 * 1024;
+const COMPRESSIBLE_EXTENSIONS = new Set(['.html', '.css', '.js', '.json', '.webmanifest', '.svg', '.txt', '.xml']);
+function cacheStaticEntry(filePath, entry) {
+  if (entry.size > MAX_STATIC_CACHE_BYTES) return;
+  if (staticFileCache.size >= MAX_STATIC_CACHE_ENTRIES && !staticFileCache.has(filePath)) {
+    staticFileCache.delete(staticFileCache.keys().next().value);
+  }
+  staticFileCache.set(filePath, entry);
+}
+function serveFile(req, res, filePath, search = '') {
   const ext = path.extname(filePath).toLowerCase();
   const type = MIME[ext] || 'application/octet-stream';
-  fs.readFile(filePath, (err, data) => {
-    if (err) { res.writeHead(404); res.end('Not found'); return; }
-    const cache = ext === '.html' ? 'no-cache' : 'public, max-age=3600';
-    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': cache });
-    res.end(data);
-  });
+  fsp.stat(filePath).then(stat => {
+    const cached = staticFileCache.get(filePath);
+    const mtime = stat.mtimeMs;
+    const load = cached && cached.mtime === mtime && cached.size === stat.size
+      ? Promise.resolve(cached)
+      : fsp.readFile(filePath).then(data => {
+        const entry = { data, mtime, size: stat.size, etag: `\"${stat.size.toString(16)}-${Math.floor(mtime).toString(16)}\"` };
+        cacheStaticEntry(filePath, entry);
+        return entry;
+      });
+    return load.then(entry => {
+      const immutable = /[?&]v=/.test(search);
+      const cache = ext === '.html' ? 'no-cache' : immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
+      if (req.headers['if-none-match'] === entry.etag) {
+        res.writeHead(304, { ETag: entry.etag, 'Cache-Control': cache });
+        return res.end();
+      }
+      const headers = { 'Content-Type': type, 'Cache-Control': cache, ETag: entry.etag };
+      let output = entry.data;
+      const accepts = String(req.headers['accept-encoding'] || '');
+      if (COMPRESSIBLE_EXTENSIONS.has(ext) && entry.data.length > 1024 && accepts.includes('br')) {
+        return zlib.brotliCompress(entry.data, (error, compressed) => {
+          if (!error) { output = compressed; headers['Content-Encoding'] = 'br'; headers.Vary = 'Accept-Encoding'; }
+          headers['Content-Length'] = output.length;
+          res.writeHead(200, headers); res.end(output);
+        });
+      }
+      if (COMPRESSIBLE_EXTENSIONS.has(ext) && entry.data.length > 1024 && accepts.includes('gzip')) {
+        return zlib.gzip(entry.data, (error, compressed) => {
+          if (!error) { output = compressed; headers['Content-Encoding'] = 'gzip'; headers.Vary = 'Accept-Encoding'; }
+          headers['Content-Length'] = output.length;
+          res.writeHead(200, headers); res.end(output);
+        });
+      }
+      headers['Content-Length'] = output.length;
+      res.writeHead(200, headers); res.end(output);
+    });
+  }).catch(() => { res.writeHead(404); res.end('Not found'); });
 }
-
 /* ---------------- server ---------------- */
 const server = http.createServer(async (req, res) => {
   try {
@@ -1193,16 +2386,20 @@ const server = http.createServer(async (req, res) => {
       }
       return await handleApi(req, res, pathname, url.searchParams);
     }
-    if (pathname === '/') return serveFile(res, path.join(__dirname, 'public', 'index.html'));
+    if (pathname === '/') return serveFile(req, res, path.join(__dirname, 'public', 'index.html'), url.search);
     const fp = path.join(__dirname, 'public', pathname.replace(/^(\.\.[\/\\])+/, ''));
     if (!fp.startsWith(path.join(__dirname, 'public'))) { res.writeHead(403); res.end('Forbidden'); return; }
-    return serveFile(res, fp);
+    return serveFile(req, res, fp, url.search);
   } catch (e) {
     console.error('Server error:', e);
     if (e.message === 'too-large') return fail(res, 413, 'Upload too large.');
     fail(res, 500, 'Something went wrong on the server.');
   }
 });
+server.keepAliveTimeout = 65 * 1000;
+server.headersTimeout = 70 * 1000;
+server.requestTimeout = 120 * 1000;
+server.maxConnections = Number(process.env.MAX_CONNECTIONS || 1000);
 
 async function startServer() {
   try { await ensureConfiguredAdmin(); }
