@@ -2237,9 +2237,13 @@ async function viewWallet() {
         <form id="wdForm" style="margin-top:13px">
           <div class="form-field">
             <label for="wdAmt">Withdraw amount (min ₦500)</label>
-            <div class="price-input"><span>₦</span><input id="wdAmt" type="number" min="500" step="100" placeholder="5000"></div>
+            <div class="price-input"><span>₦</span><input id="wdAmt" type="number" min="500" max="${Math.max(0, Math.floor(Number(d.balance) || 0))}" step="1" placeholder="5000"></div>
+            <small>Available to withdraw: ${naira(d.balance)}. You can withdraw the full available balance.</small>
           </div>
-          <button class="button button-primary button-wide" type="submit" ${d.balance < 500 ? 'disabled' : ''}>🏧 Request withdrawal</button>
+          <div class="form-actions" style="justify-content:space-between">
+            <button class="button button-quiet button-small" type="button" id="wdAll" ${d.balance < 500 ? 'disabled' : ''}>Withdraw full balance</button>
+            <button class="button button-primary" type="submit" ${d.balance < 500 ? 'disabled' : ''}>🏧 Request withdrawal</button>
+          </div>
         </form>
       </div>
       <div class="wallet-card">
@@ -2291,6 +2295,8 @@ async function viewWallet() {
       viewWallet();
     } catch (err) { toast(err.message, true); }
   };
+  const wdAll = $('#wdAll');
+  if (wdAll) wdAll.onclick = () => { $('#wdAmt').value = String(Math.floor(Number(d.balance) || 0)); };
   $('#wdForm').onsubmit = async e => {
     e.preventDefault();
     const amount = Number($('#wdAmt').value);
