@@ -12,6 +12,14 @@ This workspace contains the additive redesign of **CRI Campus Thrift Hub**, oper
 
 The server uses the Supabase service-role key only on the server. New tables have RLS enabled without permissive anonymous policies; the application accesses them through the existing server-side REST layer.
 
+### Google and Apple sign-in setup
+
+The sign-up modal includes email/password, Google and Apple options. Email works immediately. To activate Google or Apple, enable the provider in Supabase Authentication → Providers, add the provider credentials, and add the production callback URL to Authentication → URL Configuration:
+
+`https://YOUR-CRI-DOMAIN/api/auth/oauth/callback`
+
+The social buttons remain safely disabled until the corresponding provider is enabled. Do not place Google client secrets, Apple private keys or Supabase service-role keys in `public`, GitHub or chat.
+
 ### Notification migration
 
 Run `SUPABASE_NOTIFICATIONS_MIGRATION.sql` in the same Supabase project as `SUPABASE_URL` if the full nationwide migration has not yet been applied. It creates the in-app notification centre and the per-user preference column without touching listings, bookings or wallet balances. The full `SUPABASE_MIGRATION_V2.sql` includes the same notification changes and remains the preferred complete migration.
@@ -105,12 +113,19 @@ Paystack account approval is not the same as a server secret being configured. W
 3. Confirm the poster has no seller phone number, email, collection-location text, residential address or precise GPS coordinates. Confirm the safety copy says payment/escrow handling applies where enabled, receipt confirmation controls seller payout, meetups should be public, conversations should stay on-platform, and VICX helps investigate relevant signals without guaranteeing recovery.
 4. Test **Download poster**, **Share poster**, **Share on WhatsApp** and **Copy listing link** on a desktop browser and a mobile browser. On browsers without image-file sharing, verify the fallback shares/copies the listing link and the downloaded file remains available.
 5. Click **Invite someone to join** from the header and Account page. Verify the existing referral code is used and test native share where available plus WhatsApp, Telegram, Facebook and copy-link fallbacks. Confirm Campus Rewards still has its original referral controls and ledger.
-6. Verify poster/invite actions do not change item prices, stored fee splits, escrow state, authentication, VICX endpoints or PWA API caching. After deployment, hard-refresh once and confirm service-worker `cri-shell-v12` serves `app.js?v=32` and `nationwide-v2.css?v=4`.
+6. Verify poster/invite actions do not change item prices, stored fee splits, escrow state, authentication, VICX endpoints or PWA API caching. After deployment, hard-refresh once and confirm service-worker `cri-shell-v14` serves `app.js?v=34` and `nationwide-v2.css?v=5`.
+
+## Authentication acceptance checks
+
+1. Email/password sign-up and sign-in continue to work.
+2. Google and Apple buttons are visible in Join and Sign in, but stay disabled until the provider is enabled in Supabase.
+3. After enabling a provider, test a new account and an existing account with the same verified email. Confirm the user lands in the same CRI profile and session.
+4. Confirm the OAuth callback URL is allow-listed and no provider secret is committed to the repository.
 
 ## Notification acceptance checks
 
 1. The bell notification centre shows new messages, bookings, payment-in-escrow updates, delivery/refund changes, offers, Free Corner activity, request responses, reviews, rewards and withdrawal updates.
-2. A newly published listing creates a nearby-item alert only for users who share its campus, institution or state and have nearby alerts enabled. It never broadcasts every listing to every user.
-3. Repeated messages in one conversation are grouped for 10 minutes; nearby listings are grouped for 30 minutes; browser summaries are optional and limited to one reminder every five minutes.
+2. A newly published listing creates an immediate location-matched alert for users who have nearby alerts enabled; users who have not set a location receive the immediate global market alert until they add one.
+3. Every message, item, booking, payment, refund, cancellation, offer, Free Corner, payout, I Need It, review, reward and withdrawal event creates an immediate in-app notice; only app announcements and product tips are limited to one digest every 48 hours; browser summaries are optional and limited to one reminder every five minutes.
 4. Account → Notification preferences lets a user mute categories, set quiet browser hours and opt into browser summaries. In-app notices remain available in the bell centre.
 5. Clicking a notification opens the relevant item, booking, messages or request when that destination exists. Marking one item read does not mark the entire centre read.

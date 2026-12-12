@@ -273,6 +273,67 @@ function sessionCookie(token, req, maxAge = SESSION_DAYS * 86400) {
   return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
 }
 
+/* ---------------- optional Google / Apple OAuth ---------------- */
+const oauthStates = new Map();
+let oauthProviderCache = null;
+function base64Url(buffer) {
+  return Buffer.from(buffer).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+function oauthOrigin(req) {
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const host = (forwardedHost || String(req.headers.host || '')).replace(/[^a-zA-Z0-9.:-]/g, '');
+  return `${isHttps(req) ? 'https' : 'http'}://${host}`;
+}
+function safeReturnPath(value) {
+  const raw = String(value || '/');
+  return raw.startsWith('/') && !raw.startsWith('//') ? raw.slice(0, 500) : '/';
+}
+async function getOAuthProviders() {
+  if (oauthProviderCache && oauthProviderCache.expiresAt > Date.now()) return oauthProviderCache.value;
+  const value = { google: false, apple: false };
+  try {
+    const response = await fetch(`${SUPABASE_URL}/auth/v1/settings`, { headers: { apikey: SUPABASE_ANON_KEY, Accept: 'application/json' } });
+    const settings = await response.json().catch(() => ({}));
+    value.google = !!(settings.external && settings.external.google);
+    value.apple = !!(settings.external && settings.external.apple);
+  } catch (e) {}
+  oauthProviderCache = { value, expiresAt: Date.now() + 5 * 60 * 1000 };
+  return value;
+}
+function oauthRedirect(req, res, params = {}) {
+  const target = new URL('/', oauthOrigin(req));
+  for (const [key, value] of Object.entries(params)) if (value) target.searchParams.set(key, String(value));
+  res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+  res.end();
+}
+async function exchangeOAuthCode(code, verifier) {
+  const response = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=pkce`, {
+    method: 'POST',
+    headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ auth_code: code, code_verifier: verifier })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.access_token) throw new Error(data.error_description || data.msg || 'The social sign-in could not be completed.');
+  return data;
+}
+async function getOAuthUser(accessToken) {
+  const response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${accessToken}`, Accept: 'application/json' }
+  });
+  const user = await response.json().catch(() => ({}));
+  if (!response.ok || !user.email) throw new Error('The social provider did not return a usable email address.');
+  return user;
+}
+function oauthProfileName(user) {
+  const meta = user.user_metadata || {};
+  return String(meta.full_name || meta.name || meta.user_name || String(user.email).split('@')[0] || 'CRI member').trim().slice(0, 60) || 'CRI member';
+}
+
+setInterval(() => {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [state, record] of oauthStates) if (record.createdAt < cutoff) oauthStates.delete(state);
+}, 10 * 60 * 1000).unref();
+
 /* ---------------- security headers & rate limiting ---------------- */
 function securityHeaders(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -610,6 +671,7 @@ const DEFAULT_NOTIFICATION_PREFERENCES = Object.freeze({
   freeCorner: true,
   needs: true,
   rewards: true,
+  appUpdates: true,
   browser: false,
   quietStart: '22:00',
   quietEnd: '07:00'
@@ -627,14 +689,26 @@ const NOTIFICATION_PREFERENCE_BY_TYPE = {
   need_request: 'needs',
   reward: 'rewards',
   review: 'rewards',
+  announcement: 'appUpdates',
   ambassador: 'rewards'
 };
 const NOTIFICATION_COOLDOWN_MS = {
   message: 10 * 60 * 1000,
-  new_item: 30 * 60 * 1000,
+  // Market activity is immediate; only app announcements/tips are limited
+  // to a 48-hour cadence.
+  new_item: 0,
+  announcement: 48 * 60 * 60 * 1000,
   reward: 15 * 60 * 1000,
   need_request: 10 * 60 * 1000
 };
+const APP_TIPS = [
+  'Keep buyer and seller conversations inside CRI Messages so there is a clear record if you need support.',
+  'Meet at a public campus landmark, inspect an item carefully, and confirm receipt only when you are satisfied.',
+  'Complete your state, institution and campus in your profile to receive more relevant market alerts.',
+  'Use the poster button on your listing to download a branded share image without exposing private contact details.',
+  'The first three qualifying purchases have 0% buyer commission; later purchases carry the displayed buyer fee.',
+  'For a safer sale, describe condition honestly, agree the meetup in Messages and never share your password or OTP.'
+];
 const notificationPreferenceCache = new Map();
 let notificationTableAvailable = null;
 
@@ -659,6 +733,7 @@ function normalizeNotificationPreferences(value) {
     freeCorner: boolPreference(source.freeCorner, DEFAULT_NOTIFICATION_PREFERENCES.freeCorner),
     needs: boolPreference(source.needs, DEFAULT_NOTIFICATION_PREFERENCES.needs),
     rewards: boolPreference(source.rewards, DEFAULT_NOTIFICATION_PREFERENCES.rewards),
+    appUpdates: boolPreference(source.appUpdates, DEFAULT_NOTIFICATION_PREFERENCES.appUpdates),
     browser: boolPreference(source.browser, DEFAULT_NOTIFICATION_PREFERENCES.browser),
     quietStart: validQuietTime(source.quietStart, DEFAULT_NOTIFICATION_PREFERENCES.quietStart),
     quietEnd: validQuietTime(source.quietEnd, DEFAULT_NOTIFICATION_PREFERENCES.quietEnd)
@@ -677,6 +752,7 @@ function sanitizeNotificationPreferences(value, existing = {}) {
     freeCorner: source.freeCorner === undefined ? current.freeCorner : boolPreference(source.freeCorner, current.freeCorner),
     needs: source.needs === undefined ? current.needs : boolPreference(source.needs, current.needs),
     rewards: source.rewards === undefined ? current.rewards : boolPreference(source.rewards, current.rewards),
+    appUpdates: source.appUpdates === undefined ? current.appUpdates : boolPreference(source.appUpdates, current.appUpdates),
     browser: source.browser === undefined ? current.browser : boolPreference(source.browser, current.browser),
     quietStart: validQuietTime(source.quietStart, current.quietStart),
     quietEnd: validQuietTime(source.quietEnd, current.quietEnd)
@@ -745,6 +821,14 @@ async function notificationPreferencesFor(profileId, supplied) {
 function invalidateNotificationPreferences(profileId) {
   if (profileId) notificationPreferenceCache.delete(String(profileId));
 }
+async function maybeNotifyAppTip(profile) {
+  if (!profile || !profile.id) return;
+  const slot = Math.floor(Date.now() / NOTIFICATION_COOLDOWN_MS.announcement);
+  const tip = APP_TIPS[slot % APP_TIPS.length];
+  await notify(profile.id, 'announcement', 'A useful CRI tip', tip, {
+    announcementId: `tip-${slot}`, dedupeKey: 'app-updates-digest', cooldownMs: NOTIFICATION_COOLDOWN_MS.announcement
+  }, { preferences: profile.notificationPreferences });
+}
 function notificationDigestBody(items) {
   const clean = (items || []).map(x => String(x.title || '').replace(/[<>]/g, '').slice(0, 70)).filter(Boolean);
   if (clean.length <= 1) return clean[0] ? `“${clean[0]}” is now available near you.` : 'A new item is now available near you.';
@@ -769,19 +853,28 @@ async function notify(profileId, type, title, body, data = {}, options = {}) {
       const since = new Date(Date.now() - cooldownMs).toISOString();
       const recent = await notificationFind(`profileId=eq.${encodeURIComponent(profileId)}&type=eq.${encodeURIComponent(type)}&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=12`, 'id,title,body,data,read,created_at');
       const existing = recent.find(row => row.data && row.data.dedupeKey === dedupeKey);
-      if (existing && !existing.read) {
-        if (recordData.digest && recordData.item) {
+      if (existing && type === 'announcement') {
+        // App tips and product announcements share one 48-hour quiet window,
+        // even when an administrator posts different copy during that window.
+        return [existing];
+      }
+      if (existing && recordData.digest && recordData.item) {
+        if (!existing.read) {
           const previousItems = Array.isArray(existing.data.items) ? existing.data.items : [];
           const items = previousItems.concat([recordData.item]).filter((item, index, all) => item && item.id && all.findIndex(x => x.id === item.id) === index).slice(-8);
           recordData.items = items;
           recordData.item = items[items.length - 1];
           return notificationUpdate(`id=eq.${existing.id}&profileId=eq.${encodeURIComponent(profileId)}`, {
-            title: items.length > 1 ? 'New items near you' : String(title || '').slice(0, 120),
-            body: notificationDigestBody(items), data: recordData, read: false, createdAt: nowIso
+            title: 'Your CRI marketplace digest', body: notificationDigestBody(items), data: recordData, read: false, createdAt: nowIso
           });
         }
-        // One unread message/transaction notice is enough inside the cooldown;
-        // the notification center still contains the conversation itself.
+        // A read marketplace digest suppresses another digest until the full
+        // 48-hour window has passed. Direct transactional alerts are unaffected.
+        return [existing];
+      }
+      if (existing && !existing.read) {
+        // One unread non-digest notice is enough inside its cooldown; the
+        // notification centre still contains the underlying conversation.
         return [existing];
       }
     }
@@ -819,12 +912,19 @@ async function notifyNewItem(item, sellerId) {
       // missing. The location migration is what makes low-noise nearby alerts safe.
       return;
     }
-    const keyPart = [item.state, item.institution, item.campus].filter(Boolean).join('|').toLowerCase().replace(/[^a-z0-9|]+/g, '-');
-    const itemType = item.listingType === 'free' ? 'Free Corner item' : 'item';
-    const recipients = profiles.filter(profile => profile.id !== sellerId && sameNotificationLocation(item, profile)).slice(0, 100);
+    // Market listings are real-time activity: send one in-app notice for every
+    // newly published item. Location keeps alerts relevant when available;
+    // users without a saved location receive the global market alert. The
+    // separate app-announcement channel remains the two-day digest.
+    const hasItemLocation = !!(item.state || item.institution || item.campus);
+    const recipients = profiles.filter(profile => {
+      if (profile.id === sellerId) return false;
+      const hasProfileLocation = !!(profile.state || profile.institution || profile.campus);
+      return !hasItemLocation || !hasProfileLocation || sameNotificationLocation(item, profile);
+    }).slice(0, 2000);
     for (const profile of recipients) {
-      await notify(profile.id, 'new_item', `New ${itemType} near you`, `“${titleForNotification(item.title)}” is now available near you.`, {
-        dedupeKey: `nearby:${keyPart}`, cooldownMs: NOTIFICATION_COOLDOWN_MS.new_item, digest: true,
+      await notify(profile.id, 'new_item', 'New item on the market', `“${titleForNotification(item.title)}” has just been posted${item.institution || item.campus || item.state ? ' near you' : ''}.`, {
+        itemId: item.id, listingType: item.listingType || 'sale',
         item: { id: item.id, title: titleForNotification(item.title) }
       }, { preferences: profile.notificationPreferences });
     }
@@ -1054,6 +1154,79 @@ async function handleApi(req, res, pathname, query) {
   const method = req.method;
   let m; // reusable route-match variable; strict mode requires an explicit declaration
 
+  /* ---- optional social auth ---- */
+  if ((m = /^\/api\/auth\/oauth\/(google|apple)$/.exec(pathname)) && method === 'GET') {
+    const provider = m[1];
+    const mode = query.get('mode') === 'signup' ? 'signup' : 'signin';
+    if (mode === 'signup' && query.get('tnc') !== '1') return oauthRedirect(req, res, { oauth_error: 'Please agree to the CRI Terms & Conditions before creating an account.' });
+    const providers = await getOAuthProviders();
+    if (!providers[provider]) return oauthRedirect(req, res, { oauth_error: `${provider === 'google' ? 'Google' : 'Apple'} sign-in is not enabled yet. An administrator must enable it in Supabase first.` });
+    const state = base64Url(crypto.randomBytes(24));
+    const verifier = base64Url(crypto.randomBytes(48));
+    const challenge = base64Url(crypto.createHash('sha256').update(verifier).digest());
+    oauthStates.set(state, { provider, mode, verifier, createdAt: Date.now(), returnTo: safeReturnPath(query.get('returnTo')) });
+    const authorize = new URL(`${SUPABASE_URL}/auth/v1/authorize`);
+    authorize.searchParams.set('provider', provider);
+    authorize.searchParams.set('redirect_to', `${oauthOrigin(req)}/api/auth/oauth/callback`);
+    authorize.searchParams.set('code_challenge', challenge);
+    authorize.searchParams.set('code_challenge_method', 's256');
+    authorize.searchParams.set('state', state);
+    res.writeHead(302, { Location: authorize.toString(), 'Cache-Control': 'no-store' });
+    return res.end();
+  }
+  if (pathname === '/api/auth/oauth/callback' && method === 'GET') {
+    const state = String(query.get('state') || '');
+    const stateRecord = oauthStates.get(state);
+    oauthStates.delete(state);
+    if (!stateRecord) return oauthRedirect(req, res, { oauth_error: 'This social sign-in link expired. Please try again.' });
+    if (query.get('error') || query.get('error_code')) return oauthRedirect(req, res, { oauth_error: query.get('error_description') || query.get('error') || 'Social sign-in was cancelled.' });
+    try {
+      const authCode = String(query.get('code') || '');
+      if (!authCode) throw new Error('The social provider did not return a sign-in code.');
+      const tokenData = await exchangeOAuthCode(authCode, stateRecord.verifier);
+      const oauthUser = await getOAuthUser(tokenData.access_token);
+      const email = String(oauthUser.email || '').trim().toLowerCase().slice(0, 120);
+      const existing = await dbFindOne(TABLES.profiles, `email=eq.${encodeURIComponent(email)}`);
+      if (existing && existing.suspended) throw new Error('This account has been suspended.');
+      let profile = existing;
+      if (!profile) {
+        if (stateRecord.mode !== 'signup') throw new Error('No CRI account exists for this email. Choose Join and agree to the Terms & Conditions first.');
+        const nowIso = new Date().toISOString();
+        const { salt, hash } = hashPassword(crypto.randomBytes(32).toString('hex'));
+        const profileBody = {
+          name: oauthProfileName(oauthUser), email, passwordHash: hash, passwordSalt: salt,
+          role: 'user', bio: '', phone: '', avatar: null, country: 'Nigeria', state: '', institution: '', campus: '',
+          preferredLocation: '', referralCode: makeReferralCode(oauthProfileName(oauthUser)), referredBy: null,
+          tncVersion: TNC_VERSION, tncAgreedAt: nowIso, flagged: false, pointsBalance: 0,
+          walletBalance: 0, location: null, createdAt: nowIso, updatedAt: nowIso,
+          notificationPreferences: normalizeNotificationPreferences()
+        };
+        try {
+          const inserted = await dbInsert(TABLES.profiles, profileBody);
+          profile = inserted[0];
+        } catch (e) {
+          // Older deployments may not yet have the preference column. Social
+          // sign-up should still work; the notification migration can be added later.
+          if (!isMissingSchemaColumnError(e)) throw e;
+          delete profileBody.notificationPreferences;
+          const inserted = await dbInsert(TABLES.profiles, profileBody);
+          profile = inserted[0];
+        }
+        await logVicx(profile.id, email, 'oauth_signup', req, stateRecord.provider);
+        const policy = await getRewardPolicy();
+        await rewardAdd(profile.id, policy.signup, 'signup', 'Welcome points');
+      } else {
+        await logVicx(profile.id, email, 'oauth_signin', req, stateRecord.provider);
+      }
+      const sessionToken = await createSession(profile.id);
+      res.setHeader('Set-Cookie', sessionCookie(sessionToken, req));
+      return oauthRedirect(req, res, { oauth: 'success' });
+    } catch (e) {
+      console.warn('OAuth callback failed:', e.message);
+      return oauthRedirect(req, res, { oauth_error: e.message });
+    }
+  }
+
   /* ---- auth ---- */
   if (pathname === '/api/auth/signup' && method === 'POST') {
     const b = await readBody(req);
@@ -1172,6 +1345,9 @@ async function handleApi(req, res, pathname, query) {
   }
 
   /* ---- settings, directory & stats ---- */
+  if (pathname === '/api/auth/providers' && method === 'GET') {
+    return ok(res, await getOAuthProviders());
+  }
   if (pathname === '/api/settings' && method === 'GET') {
     const [pricing, buyer] = await Promise.all([
       getPricing(),
@@ -1216,6 +1392,7 @@ async function handleApi(req, res, pathname, query) {
   if (pathname === '/api/notifications' && method === 'GET') {
     if (!me) return fail(res, 401, 'Please sign in.');
     const requestedLimit = Math.min(80, Math.max(1, Number(query.get('limit')) || 50));
+    await maybeNotifyAppTip(me);
     const rows = await notificationFind(`profileId=eq.${encodeURIComponent(me.id)}&order=created_at.desc&limit=${requestedLimit}`);
     return ok(res, { notifications: rows, unread: rows.filter(x => !x.read).length, preferences: normalizeNotificationPreferences(me.notificationPreferences) });
   }
@@ -1740,9 +1917,11 @@ async function handleApi(req, res, pathname, query) {
     let itemId = null;
     if (b.itemId && await dbFindOne(TABLES.items, `id=eq.${b.itemId}`)) itemId = b.itemId;
     const msg = await dbInsert(TABLES.messages, { fromId: me.id, toId: to.id, itemId, body, createdAt: new Date().toISOString(), read: false });
+    // Message notifications are intentionally one per message. Optional
+    // browser summaries are grouped separately, so an active conversation is
+    // never silently collapsed in the in-app notification centre.
     await notify(to.id, 'message', `New message from ${String(me.name || 'a student').slice(0, 60)}`, body, {
-      messageId: msg[0]?.id, fromId: me.id, itemId,
-      dedupeKey: `message-thread:${me.id}`, cooldownMs: NOTIFICATION_COOLDOWN_MS.message
+      messageId: msg[0]?.id, fromId: me.id, itemId
     });
     return ok(res, { message: msg[0] });
   }
@@ -2095,6 +2274,31 @@ async function handleApi(req, res, pathname, query) {
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'refund_denied', refundDeniedBy: me.id, refundDeniedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
     } else return fail(res, 400, 'Unknown refund action.');
     return ok(res, { booking: await bookingOut(await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`)) });
+  }
+
+  /* ---- admin: low-noise app announcements ---- */
+  if (pathname === '/api/admin/announcements' && method === 'POST') {
+    if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
+    const b = await readBody(req);
+    const title = String(b.title || '').trim().slice(0, 120);
+    const body = String(b.body || '').trim().slice(0, 500);
+    const scope = ['all', 'state', 'institution', 'campus'].includes(b.scope) ? b.scope : 'all';
+    const value = String(b.value || '').trim().slice(0, 160).toLowerCase();
+    if (title.length < 3 || body.length < 3) return fail(res, 400, 'Add a clear announcement title and message.');
+    const announcementId = crypto.createHash('sha256').update(`${title}\0${body}\0${scope}\0${value}`).digest('hex').slice(0, 24);
+    const profiles = await dbFind(TABLES.profiles, 'role=eq.user&limit=2000', 'id,state,institution,campus,notification_preferences');
+    const recipients = profiles.filter(profile => {
+      if (scope === 'all') return true;
+      return String(profile[scope] || '').trim().toLowerCase() === value;
+    });
+    let sent = 0;
+    for (const profile of recipients) {
+      const rows = await notify(profile.id, 'announcement', title, body, {
+        announcementId, dedupeKey: 'app-updates-digest', cooldownMs: NOTIFICATION_COOLDOWN_MS.announcement
+      }, { preferences: profile.notificationPreferences });
+      if (rows.length) sent++;
+    }
+    return ok(res, { sent, matched: recipients.length, scope });
   }
 
   /* ---- admin: withdrawals ---- */

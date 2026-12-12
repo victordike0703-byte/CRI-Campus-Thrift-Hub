@@ -25,10 +25,10 @@ alter table public.profiles add column if not exists referred_by uuid references
 alter table public.profiles add column if not exists phone_verified boolean not null default false;
 alter table public.profiles add column if not exists verification_status text not null default 'unverified';
 alter table public.profiles add column if not exists points_balance integer not null default 0;
-alter table public.profiles add column if not exists notification_preferences jsonb not null default '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb;
+alter table public.profiles add column if not exists notification_preferences jsonb not null default '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"appUpdates":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb;
 -- Preserve any existing choices while adding the quiet, low-noise defaults.
 update public.profiles
-set notification_preferences = '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb || coalesce(notification_preferences, '{}'::jsonb);
+set notification_preferences = '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"appUpdates":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb || coalesce(notification_preferences, '{}'::jsonb);
 create unique index if not exists idx_profiles_referral_code on public.profiles(referral_code) where referral_code is not null;
 create index if not exists idx_profiles_state_institution on public.profiles(state, institution);
 

@@ -11,11 +11,11 @@ alter table public.profiles add column if not exists campus text default '';
 
 alter table public.profiles
   add column if not exists notification_preferences jsonb not null default
-  '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb;
+  '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"appUpdates":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb;
 
 update public.profiles
 set notification_preferences =
-  '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb
+  '{"messages":true,"transactions":true,"offers":true,"newItems":true,"freeCorner":true,"needs":true,"rewards":true,"appUpdates":true,"browser":false,"quietStart":"22:00","quietEnd":"07:00"}'::jsonb
   || coalesce(notification_preferences, '{}'::jsonb);
 
 create table if not exists public.notifications (

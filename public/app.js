@@ -121,7 +121,7 @@ let lastNotificationUnread = null;
 let lastBrowserNotificationAt = 0;
 const DEFAULT_CLIENT_NOTIFICATION_PREFERENCES = {
   messages: true, transactions: true, offers: true, newItems: true,
-  freeCorner: true, needs: true, rewards: true, browser: false,
+  freeCorner: true, needs: true, rewards: true, appUpdates: true, browser: false,
   quietStart: '22:00', quietEnd: '07:00'
 };
 function clientNotificationPreferences() {
@@ -529,6 +529,14 @@ function openAuth(mode) {
       <h2>${isSignup ? 'Join the market' : 'Welcome back'}</h2>
       <p class="modal-intro">${isSignup ? 'Create a free account to buy and sell fairly-used items with other students.' : 'Sign in to buy, sell and manage your listings.'}</p>
       <div class="auth-error hidden" id="authError"></div>
+      <div class="auth-social" id="authSocial">
+        <div class="auth-divider"><span>or continue with</span></div>
+        <div class="auth-social-buttons">
+          <button type="button" class="button button-quiet auth-provider" data-oauth-provider="google">G&nbsp;&nbsp; Continue with Google</button>
+          <button type="button" class="button button-quiet auth-provider" data-oauth-provider="apple">&nbsp;&nbsp; Continue with Apple</button>
+        </div>
+        <small class="auth-provider-note" id="authProviderNote">Loading social sign-in options…</small>
+      </div>
       <form id="authForm" novalidate>
         ${isSignup ? `
         <div class="form-field">
@@ -581,6 +589,29 @@ function openAuth(mode) {
   $('#authClose').onclick = close;
   $('#authBackdrop').onclick = e => { if (e.target.id === 'authBackdrop') close(); };
   $('#authSwitch').onclick = () => openAuth(isSignup ? 'signin' : 'signup');
+  const providerNote = $('#authProviderNote');
+  $$('[data-oauth-provider]', root).forEach(button => button.onclick = () => {
+    const provider = button.dataset.oauthProvider;
+    if (isSignup && !$('#aTnc').checked) {
+      const errBox = $('#authError');
+      errBox.textContent = 'Please agree to the Terms & Conditions before creating an account with a social provider.';
+      errBox.classList.remove('hidden');
+      return;
+    }
+    button.disabled = true; button.textContent = 'Opening secure sign-in…';
+    const returnTo = location.pathname + location.hash;
+    window.location.href = `/api/auth/oauth/${provider}?mode=${isSignup ? 'signup' : 'signin'}&tnc=${isSignup ? '1' : '0'}&returnTo=${encodeURIComponent(returnTo)}`;
+  });
+  api('/api/auth/providers').then(providers => {
+    $$('[data-oauth-provider]', root).forEach(button => {
+      const enabled = !!providers[button.dataset.oauthProvider];
+      button.disabled = !enabled;
+      if (!enabled) button.title = 'This provider must be enabled in Supabase first.';
+    });
+    if (providerNote) providerNote.textContent = (providers.google || providers.apple)
+      ? 'Social sign-in is protected by Supabase. Email sign-in remains available.'
+      : 'Google and Apple sign-in will appear here after an administrator enables them in Supabase.';
+  }).catch(() => { if (providerNote) providerNote.textContent = 'Email sign-in is available. Social providers are not configured yet.'; });
   // Password show/hide toggle
   $('#aPassToggle').onclick = () => {
     const input = $('#aPass');
@@ -2381,7 +2412,7 @@ async function viewAccount() {
       <details>
         <summary>🔔 Notification preferences</summary>
         <div class="accordion-body">
-          <p class="muted" style="margin:0 0 13px">CRI groups nearby listing alerts and limits browser summaries to one quiet reminder every five minutes. Booking, payment and message updates stay in your notification centre unless you turn a category off.</p>
+          <p class="muted" style="margin:0 0 13px">New market items, bookings, payments and messages arrive immediately in your notification centre. App tips and announcements are grouped to no more than once every two days; browser summaries are optional and limited to one quiet reminder every five minutes.</p>
           <form id="notificationPrefsForm" class="notification-preferences-form">
             <label class="checkbox-line"><input type="checkbox" id="npMessages" ${np.messages ? 'checked' : ''}> <span><b>Messages</b><small>When someone sends you a message.</small></span></label>
             <label class="checkbox-line"><input type="checkbox" id="npTransactions" ${np.transactions ? 'checked' : ''}> <span><b>Bookings and payments</b><small>Bookings, escrow, delivery, payouts and refunds.</small></span></label>
@@ -2390,6 +2421,7 @@ async function viewAccount() {
             <label class="checkbox-line"><input type="checkbox" id="npFreeCorner" ${np.freeCorner ? 'checked' : ''}> <span><b>Free Corner</b><small>Giveaway interest and collection updates.</small></span></label>
             <label class="checkbox-line"><input type="checkbox" id="npNeeds" ${np.needs ? 'checked' : ''}> <span><b>I Need It</b><small>Responses to requests you make or answer.</small></span></label>
             <label class="checkbox-line"><input type="checkbox" id="npRewards" ${np.rewards ? 'checked' : ''}> <span><b>Rewards and community</b><small>Referral, reviews and ambassador updates.</small></span></label>
+            <label class="checkbox-line"><input type="checkbox" id="npAppUpdates" ${np.appUpdates ? 'checked' : ''}> <span><b>App updates and tips</b><small>Important CRI announcements, feature updates and safety reminders.</small></span></label>
             <div class="notification-quiet-row"><label for="npQuietStart">Quiet browser hours</label><input id="npQuietStart" type="time" value="${esc(np.quietStart)}"><span>to</span><input id="npQuietEnd" type="time" value="${esc(np.quietEnd)}"></div>
             <label class="checkbox-line"><input type="checkbox" id="npBrowser" ${np.browser ? 'checked' : ''}> <span><b>Quiet browser summaries</b><small>Optional; only while CRI is open or installed, and never during quiet hours. Current permission: ${esc(browserPermission)}.</small></span></label>
             <div class="form-actions"><button class="button button-primary" type="submit">Save notification settings</button><button class="button button-quiet" type="button" id="npPermission">Allow browser alerts</button></div>
@@ -2491,6 +2523,7 @@ async function viewAccount() {
       freeCorner: $('#npFreeCorner').checked,
       needs: $('#npNeeds').checked,
       rewards: $('#npRewards').checked,
+      appUpdates: $('#npAppUpdates').checked,
       browser: $('#npBrowser').checked,
       quietStart: $('#npQuietStart').value || '22:00',
       quietEnd: $('#npQuietEnd').value || '07:00'
@@ -2656,6 +2689,11 @@ async function viewAdmin() {
       <small>Buyer policy: first 3 qualifying purchases are 0%; purchase 4 onward is 1%. Existing booking records keep their stored historical split. New listings and bookings always snapshot seller 2.5% and the buyer's current fee tier.</small>
     </div>
     <div class="form-card" style="max-width:none;margin-bottom:26px">
+      <span class="eyebrow"><i></i>Member updates</span><h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0 12px">Send a quiet app announcement</h2>
+      <p class="muted">Announcements respect each member's App updates preference and are deduplicated for 48 hours.</p>
+      <form id="adminAnnouncementForm"><div class="form-grid"><div class="form-field"><label for="adAnnouncementTitle">Title</label><input id="adAnnouncementTitle" maxlength="120" placeholder="e.g. New safety feature available" required></div><div class="form-field"><label for="adAnnouncementScope">Audience</label><select id="adAnnouncementScope"><option value="all">Everyone</option><option value="state">State</option><option value="institution">Institution</option><option value="campus">Campus</option></select></div><div class="form-field full-field"><label for="adAnnouncementValue">Audience value (only for a targeted announcement)</label><input id="adAnnouncementValue" maxlength="160" placeholder="e.g. Anambra or Awka Campus"></div><div class="form-field full-field"><label for="adAnnouncementBody">Message</label><textarea id="adAnnouncementBody" maxlength="500" placeholder="Keep it useful and concise." required></textarea></div><div class="form-actions full-field"><button class="button button-primary" type="submit">Send announcement</button></div></div></form>
+    </div>
+    <div class="form-card" style="max-width:none;margin-bottom:26px">
       <span class="eyebrow"><i></i>Nationwide directory</span><h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0 12px">Add an institution or campus</h2>
       <form id="adminInstitutionForm"><div class="form-grid"><div class="form-field"><label for="adInstName">Institution name</label><input id="adInstName" maxlength="180" placeholder="e.g. University of Nigeria, Nsukka" required></div><div class="form-field"><label for="adInstState">State</label><select id="adInstState"><option value="">Choose state</option>${stateOpts('', false)}</select></div><div class="form-field"><label for="adInstType">Institution type</label><select id="adInstType"><option value="university">University</option><option value="polytechnic">Polytechnic</option><option value="college_of_education">College of education</option><option value="other">Other recognised tertiary</option></select></div><div class="form-field"><label for="adInstCampuses">Campuses</label><input id="adInstCampuses" maxlength="500" placeholder="Main Campus, City Campus"></div><div class="form-actions full-field"><button class="button button-primary" type="submit">Add to directory</button></div></div></form><div class="directory-admin-list">${(dir.institutions || []).map(i => `<span class="meta-chip">${esc(i.name)} · ${esc(i.state)} · ${(i.campuses || []).length} campus${(i.campuses || []).length === 1 ? '' : 'es'}</span>`).join('')}</div>
     </div>
@@ -2686,6 +2724,19 @@ async function viewAdmin() {
   };
   const adminInstitutionForm = $('#adminInstitutionForm');
   if (adminInstitutionForm) adminInstitutionForm.onsubmit = async e => { e.preventDefault(); try { await api('/api/admin/institutions', { method: 'POST', body: { name: $('#adInstName').value.trim(), state: $('#adInstState').value, type: $('#adInstType').value, campuses: $('#adInstCampuses').value.split(',').map(x => x.trim()).filter(Boolean) } }); toast('Institution added to the nationwide directory.'); viewAdmin(); } catch (err) { toast(err.message, true); } };
+
+  const adminAnnouncementForm = $('#adminAnnouncementForm');
+  if (adminAnnouncementForm) adminAnnouncementForm.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const result = await api('/api/admin/announcements', { method: 'POST', body: {
+        title: $('#adAnnouncementTitle').value.trim(), body: $('#adAnnouncementBody').value.trim(),
+        scope: $('#adAnnouncementScope').value, value: $('#adAnnouncementValue').value.trim()
+      } });
+      toast(`Announcement sent to ${result.sent} member${result.sent === 1 ? '' : 's'}.`);
+      adminAnnouncementForm.reset();
+    } catch (err) { toast(err.message, true); }
+  };
 
   $$('[data-wd]').forEach(b => b.onclick = async () => {
     try {
@@ -3109,6 +3160,13 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
     me = m.user;
     if (!me) setClientSessionToken('');
     isAdmin = !!m.admin;
+    const oauthParams = new URL(window.location.href).searchParams;
+    const oauthError = oauthParams.get('oauth_error');
+    const oauthSuccess = oauthParams.get('oauth') === 'success';
+    if (oauthError || oauthSuccess) {
+      history.replaceState({}, '', window.location.pathname + window.location.hash);
+      setTimeout(() => toast(oauthError || 'Social sign-in successful. Welcome to CRI Campus Thrift Hub! 🎉', !!oauthError), 100);
+    }
     const paymentReference = new URL(window.location.href).searchParams.get('paystack_reference');
     if (paymentReference && me) {
       try {
