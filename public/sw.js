@@ -1,10 +1,10 @@
-const CACHE = 'cri-shell-v14';
+const CACHE = 'cri-shell-v15';
 const SHELL = [
   '/',
   '/index.html',
-  '/styles.css?v=24',
+  '/styles.css?v=25',
   '/nationwide-v2.css?v=5',
-  '/app.js?v=34',
+  '/app.js?v=35',
   '/fonts/inter-latin.woff2',
   '/fonts/inter-latin-ext.woff2',
   '/manifest.webmanifest',

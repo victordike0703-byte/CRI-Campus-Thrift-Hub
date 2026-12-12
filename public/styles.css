@@ -297,7 +297,7 @@ html[data-theme="dark"] .agent-avatar{background:#22352a;color:#9ed3ac}
 .order-breakdown{display:flex;gap:8px;flex-wrap:wrap;margin-top:7px;font-size:10px;font-weight:750;color:#5c745f}
 .order-breakdown span{background:var(--chip-bg);border-radius:100px;padding:3px 8px}
 .order-side{display:flex;flex-direction:column;gap:7px;align-items:flex-end;text-align:right}
-.status-badge{display:inline-flex;align-items:center;gap:6px;border-radius:100px;padding:5px 11px;font-size:10px;font-weight:850;letter-spacing:.03em;text-transform:uppercase}
+.status-badge{display:inline-flex;align-items:center;gap:6px;max-width:100%;border-radius:100px;padding:5px 11px;font-size:10px;font-weight:850;letter-spacing:.03em;text-transform:uppercase;white-space:normal;overflow-wrap:anywhere}
 .status-badge i{width:6px;height:6px;border-radius:100%;background:currentColor}
 .status-pending{background:#fdf0e6;color:#a45a1f}
 .status-accepted{background:#e7f3e9;color:#2f7a45}
@@ -403,7 +403,7 @@ html[data-theme="dark"] .footer{background:#13201a}
 .footer-house-logo{width:38px;height:36px;color:#183b31;flex:none}
 html[data-theme="dark"] .footer-house-logo{color:#9ed3ac}
 .footer-brand-copy strong{font-size:14px;letter-spacing:-.025em;display:block}
-.footer-brand-copy small{font-size:10.5px;color:#68776f;display:block}
+.footer-brand-copy small{font-size:10.5px;color:#68776f;display:block}.footer-brand-copy .footer-description{max-width:420px;margin-top:4px;font-size:10px;line-height:1.45}
 .footer-support{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;font-size:11px;color:#65756a}
 .footer-support strong{color:var(--green);font-size:11px}
 .footer-support a{color:inherit;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
@@ -678,3 +678,36 @@ html[data-theme="dark"] .stat-icon,html[data-theme="dark"] .how-num{box-shadow:i
 .enhance-btn.active{background:var(--green);color:#fff;border-color:var(--green)}
 .item-video{display:block;width:100%;max-height:420px;margin-top:12px;border-radius:12px;background:#101712}
 .item-video-card{overflow:hidden}
+
+/* ---------- compact phone header and mobile-safe data cards ---------- */
+@media (max-width:480px){
+  .nav-wrap{min-height:58px;padding:8px 10px;gap:5px}
+  .brand{gap:6px;min-width:0;flex:1 1 auto;align-items:center}
+  .brand-mark{width:28px;height:30px;border-radius:9px;font-size:10px}
+  .brand-copy{min-width:0}
+  .brand-copy>span{display:block;max-width:82px;font-size:11px;line-height:1.04;white-space:normal;overflow:visible}
+  .nav-actions{gap:4px;flex:0 0 auto}
+  .nav-actions .theme-toggle,.nav-actions .notification-button{width:30px;height:30px;border-radius:9px;font-size:12px}
+  .nav-actions .button-primary[data-nav="sell"]{width:42px;min-height:30px;padding:5px 4px;border-radius:9px;font-size:0;gap:0}
+  .nav-actions .button-primary[data-nav="sell"]:after{content:"Sell";font-size:10px;font-weight:800}
+  .avatar-chip{width:30px;height:30px;font-size:10px;border-width:1px}
+  .mobile-menu{width:30px;height:30px;border-radius:9px;font-size:16px;flex:none}
+  .footer-inner{padding-left:16px;padding-right:16px;align-items:flex-start}
+  .footer-support,.footer-links{width:100%}
+  .footer-links{gap:5px 10px}
+  .footer-links button{padding-left:0}
+}
+@media (max-width:340px){
+  .brand-copy>span{max-width:72px;font-size:10.5px}
+  .nav-actions .button-primary[data-nav="sell"]{width:32px}
+  .nav-actions .button-primary[data-nav="sell"]:after{content:"＋";font-size:16px}
+}
+@media (max-width:640px){
+  .admin-table{display:block;border:0;background:transparent;overflow:visible}
+  .admin-table thead{display:none}
+  .admin-table tbody,.admin-table tr,.admin-table td{display:block;width:100%}
+  .admin-table tr{margin:0 0 9px;padding:10px 12px;border:1px solid var(--line);border-radius:13px;background:var(--surface);overflow-wrap:anywhere}
+  .admin-table td{padding:3px 0;border:0;white-space:normal;overflow-wrap:anywhere}
+  .admin-table td+td{margin-top:4px;padding-top:6px;border-top:1px solid var(--line)}
+  .admin-table code{white-space:normal;overflow-wrap:anywhere}
+}

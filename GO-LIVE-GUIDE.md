@@ -6,9 +6,11 @@ This workspace contains the additive redesign of **CRI Campus Thrift Hub**, oper
 
 1. Open the existing Supabase project’s SQL Editor.
 2. Review and run `SUPABASE_MIGRATION_V2.sql` once.
-3. Confirm the statement completes without errors before deploying `server.js`.
-4. The migration is additive for the nationwide directory, location fields, Free Corner, I Need It, saves, notifications, rewards, ambassadors and completed-transaction reviews. It does not create fake users, reviews, transactions or statistics.
-5. Existing booking commission fields are preserved. If a legacy booking is missing a split, the migration keeps the historical 5% seller-side fallback rather than silently repricing that transaction. New transactions use the buyer's first-three-purchases policy and an exact 2.5% seller commission.
+3. Review and run `SUPABASE_PAYOUTS_MIGRATION.sql` once if the normalized payout workflow is being enabled.
+4. Confirm the statements complete without errors before deploying `server.js`.
+5. The migrations are additive for the nationwide directory, location fields, Free Corner, I Need It, saves, notifications, rewards, ambassadors, reviews and payout audit state. They do not create fake users, reviews, transactions or statistics.
+6. Existing booking commission fields are preserved. If a legacy booking is missing a split, the migration keeps the historical 5% seller-side fallback rather than silently repricing that transaction. New transactions use the buyer's first-three-purchases policy and an exact 2.5% seller commission.
+7. The payout migration never changes historical wallet balances, marks a bank transfer successful, or retries a provider request. It adds the records needed to explain legacy wallet credits and to protect new payout requests.
 
 The server uses the Supabase service-role key only on the server. New tables have RLS enabled without permissive anonymous policies; the application accesses them through the existing server-side REST layer.
 
@@ -38,7 +40,8 @@ The live footer, Terms & Conditions, Privacy policy and `/api/settings` expose t
 - Seller commission is fixed at **2.5%** for new marketplace sales; the admin screen confirms the policy rather than changing the rate.
 - The server counts durable buyer booking records and snapshots buyer/seller fee amounts on every booking.
 - Paystack remains optional until `PAYSTACK_SECRET_KEY` is configured on Render. The UI does not claim that live credentials are connected when they are not.
-- Escrow is unchanged: seller funds remain held until the buyer confirms receipt. Non-delivery refunds require administrator authorization.
+- Escrow remains buyer-confirmed. With the payout migration applied, buyer confirmation creates a payout request but does not mark the transaction complete; only a provider-confirmed transfer success completes it. Without the migration, the legacy internal-wallet compatibility path remains visible as a wallet credit and is not represented as a bank payout.
+- Non-delivery refunds require administrator authorization.
 - Delivery and meetup forms accept broad public-campus landmarks only; precise residential addresses must not be entered or exposed.
 - VICX disclosure, device/IP/phone activity tracking, admin-only investigations, blacklist/fraud workflow and retention after account deletion remain in place.
 
@@ -65,11 +68,13 @@ Verify these names on the existing Render service before deploy:
 - `ADMIN_PASSWORD`
 - `NODE_ENV=production`
 
-Optional payment variable:
+Optional payment variables:
 
 - `PAYSTACK_SECRET_KEY` — server-side Paystack secret only. Never place it in `public`, HTML, JavaScript, a workspace archive, GitHub, chat, or `.env` committed to source control.
+- `PAYSTACK_TRANSFERS_ENABLED=true` — explicit opt-in for bank transfers. Leave unset/false until the live account, recipient flow, balance, approvals and webhook have been tested.
+- `PAYSTACK_TRANSFER_SOURCE=balance` — the Paystack transfer source used by the server.
 
-The user previously confirmed Test Mode after Render configuration. A new live-payment test still requires the live key to be configured directly in Render; no live key is assumed here.
+The user previously confirmed Test Mode after Render configuration. A new live-payment test still requires the live key to be configured directly in Render; no live key is assumed here. The collection key does not by itself enable seller bank payouts.
 
 ## Deployment sequence
 
@@ -88,7 +93,9 @@ The user previously confirmed Test Mode after Render configuration. A new live-p
 4. A sale listing shows the buyer tiers — ₦0 fee for the first three purchases, then 1% — and a fixed 2.5% seller fee; a Free Corner listing has no price or commission.
 5. Booking totals equal the item price for a buyer within the first three purchases and price plus 1% afterward. Paystack, if configured, verifies the exact server-side amount before the booking becomes paid/escrow.
 6. A seller cannot withdraw held funds before buyer confirmation. An overdue refund still requires administrator authorization.
-7. Free Corner interest, recipient selection and collected status work without a sale booking.
+7. In the payout-migration mode, buyer confirmation creates exactly one payout intent, leaves completion pending, and never credits the seller wallet. A verified `transfer.success` is the only success path; duplicate webhooks do not duplicate ledger, item-sale or notification effects.
+8. Admin payout monitoring explains the exact legacy case `e25975c2-0bc1-45b0-b7f2-cebf342ad458`: Paystack collection reference `cri_e25975c2-0bc1-45b0-b7f2-cebf342ad458_ec5c58145f`, internal wallet credit of ₦6,000 less ₦150 commission, no withdrawal and no provider transfer record. Do not retry it until the live Paystack transfer history is verified.
+9. Free Corner interest, recipient selection and collected status work without a sale booking.
 8. I Need It posts, expires, accepts seller responses and creates notifications.
 9. Rewards sharing, referral ledger and redemption request are visible; do not invent points or successful events.
 10. The ambassador form records an application and the admin can activate/suspend/set a target.
@@ -102,9 +109,22 @@ The user previously confirmed Test Mode after Render configuration. A new live-p
 
 The server uses a short bounded pricing/directory cache, coalesces concurrent cache misses, parallelizes independent database reads, returns lean listing responses with one cover image, keeps API responses private, and serves static assets from a bounded in-memory cache with ETags and Brotli/gzip negotiation. These are safeguards, not a capacity guarantee: measure the deployed Supabase/Render combination with realistic traffic before increasing limits.
 
-## Paystack reminder
+## Paystack collection and seller payout correction
 
-Paystack account approval is not the same as a server secret being configured. When `PAYSTACK_SECRET_KEY` is absent, the server returns a clear configuration message and does not expose a fake checkout. When it is present, the booking flow initializes and verifies the exact NGN total server-side. Automatic Paystack Transfers/split payouts are not claimed; seller wallet withdrawals remain administrator processed.
+Paystack account approval is not the same as a server secret being configured. When `PAYSTACK_SECRET_KEY` is absent, the server returns a clear configuration message and does not expose a fake checkout. When it is present, the booking flow initializes and verifies the exact NGN total server-side.
+
+Collections and Transfers are separate Paystack capabilities. A seller bank payout requires all of the following:
+
+1. Run `SUPABASE_PAYOUTS_MIGRATION.sql` in the real project.
+2. Configure a live Paystack secret directly in Render and enable `PAYSTACK_TRANSFERS_ENABLED=true` only after testing.
+3. Set the Paystack dashboard webhook to `https://YOUR-RENDER-DOMAIN/api/paystack/webhook`.
+4. Let each seller save a verified recipient through Wallet. Only the Paystack recipient code and masked account details are stored.
+5. Confirm that Paystack transfer approvals/OTP settings and Paystack balance are appropriate for the intended operating model.
+6. Test `pending`, `success`, `failed`, `reversed`, duplicate-webhook and lost-response cases in Test Mode first, then repeat with a controlled live amount.
+
+The server generates one payout reference per booking, records provider responses, verifies the `x-paystack-signature` HMAC over the raw webhook body, ignores duplicate provider events, and does not retry a non-conclusive request automatically. An administrator must verify the provider status before retrying a failed or unknown payout, and the retry reuses the same reference. The admin control room distinguishes collection paid, escrow held, buyer confirmation, payout queued, provider pending, provider success, provider failure/reversal, legacy wallet credit and unknown state.
+
+Do not mark a seller paid because a buyer clicked confirm, because a wallet ledger entry exists, or because a transfer request returned HTTP 200. Only provider evidence with `data.status=success` can complete the normalized payout. Until the migration and provider prerequisites are ready, the current legacy wallet/withdrawal path remains available for compatibility and is explicitly shown as not being bank-transfer evidence.
 
 ## Social poster and invite acceptance checks
 
@@ -113,7 +133,7 @@ Paystack account approval is not the same as a server secret being configured. W
 3. Confirm the poster has no seller phone number, email, collection-location text, residential address or precise GPS coordinates. Confirm the safety copy says payment/escrow handling applies where enabled, receipt confirmation controls seller payout, meetups should be public, conversations should stay on-platform, and VICX helps investigate relevant signals without guaranteeing recovery.
 4. Test **Download poster**, **Share poster**, **Share on WhatsApp** and **Copy listing link** on a desktop browser and a mobile browser. On browsers without image-file sharing, verify the fallback shares/copies the listing link and the downloaded file remains available.
 5. Click **Invite someone to join** from the header and Account page. Verify the existing referral code is used and test native share where available plus WhatsApp, Telegram, Facebook and copy-link fallbacks. Confirm Campus Rewards still has its original referral controls and ledger.
-6. Verify poster/invite actions do not change item prices, stored fee splits, escrow state, authentication, VICX endpoints or PWA API caching. After deployment, hard-refresh once and confirm service-worker `cri-shell-v14` serves `app.js?v=34` and `nationwide-v2.css?v=5`.
+6. Verify poster/invite actions do not change item prices, stored fee splits, escrow state, authentication, VICX endpoints or PWA API caching. After deployment, hard-refresh once and confirm service-worker `cri-shell-v15` serves `app.js?v=35`, `styles.css?v=25` and `nationwide-v2.css?v=5`.
 
 ## Authentication acceptance checks
 

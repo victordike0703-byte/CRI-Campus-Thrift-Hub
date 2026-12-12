@@ -567,7 +567,7 @@ function openAuth(mode) {
           <b>1. Accounts.</b> One account per person, with your real name and details you may prove are yours.<br>
           <b>2. Trading.</b> Only legal, fairly-used items you own, described honestly. No fakes, no scams.<br>
           <b>3. Commission fees.</b> The first <b>three qualifying purchases</b> have <b>0% buyer commission</b>; from the fourth purchase onward the buyer commission is <b>1%</b>. Sellers are charged a fixed <b>2.5%</b> commission on paid marketplace sales and it is deducted from the seller payout. Example at 2.5%: a ₦10,000 item costs a first-three buyer ₦10,000 and the seller receives ₦9,750 after escrow release; a later buyer pays ₦10,100 and the seller still receives ₦9,750. The exact stored split is shown before booking.<br>
-          <b>4. Escrow payments.</b> Buyer payments are <b>held in escrow</b> — the seller can see the payment but <b>cannot withdraw it</b> until the buyer confirms receiving the item. On confirmation the seller receives the price minus the fixed 2.5% seller commission, and CRI receives that commission. Bookings hold items for 24 hours pending payment.<br>
+          <b>4. Escrow payments.</b> Buyer payments are <b>held in escrow</b> — the seller can see the payment but <b>cannot withdraw it</b> until the buyer confirms receiving the item. Confirmation creates an auditable payout request; the seller is marked complete only after the supported provider confirms the payout, while the legacy wallet compatibility path is shown separately. Bookings hold items for 24 hours pending payment.<br>
           <b>5. VICX anti-fraud tracking.</b> The <b>VICX</b> system records your <b>phone number, IP address, devices (including a device fingerprint), sign-in and sign-out history (including failed attempts)</b>, key activity, and — if you choose to share it — your <b>GPS location</b>. Used <b>only</b> to investigate fraud or misconduct, visible only to administrators, and shared with <b>law enforcement</b> to recover funds where required.<br>
           <b>6. Non-delivery fraud.</b> Taking payment without delivering is fraud. Confirmed fraudsters are suspended, the buyer's escrow is refunded, and their <b>devices and IPs are blacklisted</b> — VICX alerts administrators if they ever return.<br>
           <b>7. Deleting your account does not erase VICX records.</b><br>
@@ -1176,6 +1176,7 @@ async function viewItem(r) {
   /* status panel: sold / booked (buyer, seller, or other student) */
   const bkSt = bk ? bk.status : null; // active | paid | delivered
   const inEscrow = bkSt === 'paid' || bkSt === 'delivered';
+  const payoutPending = !!(bk && bk.payoutStatus && bk.payoutStatus !== 'successful' && !['released', 'confirmed'].includes(bk.status));
   let statusBlock = '';
   if (sold) {
     statusBlock = `<div class="notice-card"><strong>✅ This item is sold</strong><p>It now carries the official CRI SOLD seal. Browse the market for something similar.</p></div>`;
@@ -1209,12 +1210,12 @@ async function viewItem(r) {
   } else if (booked && bk && bk.isMine && inEscrow) {
     statusBlock = `
       <div class="booked-panel">
-        <h4>🔒 ${bkSt === 'delivered' ? 'Item delivered — please confirm' : 'Payment held in escrow'}</h4>
-        <p>You paid <b>${naira(it.total)}</b> on <b>${new Date(bk.paidAt || Date.now()).toLocaleString('en-GB', { date: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</b>. The seller can see the payment but <b>cannot withdraw it</b> — the money is only released when you confirm you have received the item.</p>
-        ${bkSt === 'delivered' ? '<p>📦 The seller marked this item as delivered. Check it carefully, then confirm to release the payment.</p>' : '<p>Waiting for the seller to deliver the item.</p>'}
+        <h4>🔒 ${payoutPending ? 'Receipt confirmed — payout in progress' : bkSt === 'delivered' ? 'Item delivered — please confirm' : 'Payment held in escrow'}</h4>
+        <p>You paid <b>${naira(it.total)}</b> on <b>${new Date(bk.paidAt || Date.now()).toLocaleString('en-GB', { date: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</b>. The seller can see the payment but <b>cannot withdraw it</b> — the money stays protected until the payout is provider-confirmed.</p>
+        ${payoutPending ? `<p>✅ You confirmed receipt. CRI has created a payout request; current state: <b>${esc(bk.payoutStatus)}</b>. This booking is not marked completed until the provider confirms the bank transfer.</p>` : bkSt === 'delivered' ? '<p>📦 The seller marked this item as delivered. Check it carefully, then confirm to release the payment.</p>' : '<p>Waiting for the seller to deliver the item.</p>'}
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
-          <button class="button button-primary" data-release="${esc(bk.id)}" data-price="${it.price}" data-fee="${it.commission}" data-seller="${it.sellerReceives}" data-seller-fee="${it.sellerCommission}" data-total="${it.total}">✅ Confirm item received</button>
-          <button class="button button-danger" data-report="${esc(bk.id)}" data-itemtitle="${esc(it.title)}">⚠ Report a problem</button>
+          ${payoutPending ? '' : `<button class="button button-primary" data-release="${esc(bk.id)}" data-price="${it.price}" data-fee="${it.commission}" data-seller="${it.sellerReceives}" data-seller-fee="${it.sellerCommission}" data-total="${it.total}">✅ Confirm item received</button>`}
+          ${payoutPending ? '' : `<button class="button button-danger" data-report="${esc(bk.id)}" data-itemtitle="${esc(it.title)}">⚠ Report a problem</button>`}
         </div>
         <p style="margin-top:9px;font-size:10.5px">Seller gone silent or item never arrived? Open a case — your money stays frozen in escrow while it is investigated.</p>
       </div>`;
@@ -1224,7 +1225,7 @@ async function viewItem(r) {
         <h4>${inEscrow ? '🔒 Payment held in escrow' : '🔒 Booked — awaiting payment'}</h4>
         ${inEscrow ? '' : '<div class="booked-countdown" data-countdown>…</div>'}
         <p>Booked by <b>${esc(bk.buyerName || 'a student')}</b>.${inEscrow
-          ? ` Their payment of <b>${naira(it.total)}</b> is <b>held in escrow</b> — you will receive <b>${naira(it.price)}</b> in your wallet once they confirm receiving the item (${naira(it.sellerCommission)} seller commission goes to CRI). Deliver the item, then mark it delivered.`
+          ? ` Their payment of <b>${naira(it.total)}</b> is <b>held in escrow</b> — after receipt confirmation CRI creates a provider-tracked payout for <b>${naira(it.sellerReceives)}</b> (${naira(it.sellerCommission)} seller commission goes to CRI). Deliver the item, then mark it delivered.`
           : ' If they don\'t record payment before the timer ends, the item is released automatically.'}</p>
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
           ${bkSt === 'paid' ? '<button class="button button-primary" data-bkact="delivered">📦 Mark item as delivered</button>' : ''}
@@ -1290,7 +1291,7 @@ async function viewItem(r) {
               <dt>Buyer commission (${it.buyerCommissionRate ?? 0}%)</dt><dd>${naira(it.buyerCommission ?? it.commission)}</dd>
               <div class="grand"><dt>Buyer pays</dt><dd>${naira(it.totalBuyerPays || it.total)}</dd></div>
               <dt>Seller commission (${it.sellerCommissionRate ?? sellerRate()}%)</dt><dd>−${naira(it.sellerCommission)}</dd>
-              <div class="grand"><dt>Seller receives after confirmation</dt><dd>${naira(it.sellerReceives)}</dd></div>
+              <div class="grand"><dt>Seller payout amount</dt><dd>${naira(it.sellerReceives)}</dd></div>
             </dl>`}
           </div>
           ${statusBlock}
@@ -1425,9 +1426,9 @@ function confirmRelease(d, itemTitle) {
   root.querySelector('.modal-backdrop').onclick = e => { if (e.target.classList.contains('modal-backdrop')) close(); };
   $('#rlConfirm').onclick = async () => {
     try {
-      await api('/api/bookings/' + d.release, { method: 'PATCH', body: { action: 'release' } });
+      const result = await api('/api/bookings/' + d.release, { method: 'PATCH', body: { action: 'release' } });
       close();
-      toast('Payment released — the seller has been paid and the item is SOLD. 🎉');
+      toast(result.booking && result.booking.payoutStatus ? 'Receipt confirmed. The payout request is queued; the seller is marked complete only after provider confirmation.' : 'Payment released — the seller has been credited to the legacy CRI wallet. 🎉');
       route();
     } catch (e) { close(); toast(e.message, true); }
   };
@@ -2016,6 +2017,8 @@ async function viewBookings() {
   const labels = { active: 'Booked ⏳', paid: '🔒 In escrow', delivered: '📦 Delivered', released: '✓ Paid out', confirmed: '✓ Completed', refunded: '↩ Refunded', expired: 'Expired · released', declined: 'Declined', cancelled: 'Cancelled' };
   const card = (b, side) => {
     const kase = caseByBooking[b.id];
+    const payoutPending = b.payoutStatus && !['successful'].includes(b.payoutStatus) && !['released', 'confirmed'].includes(b.status);
+    const payoutCopy = { queued: 'Payout queued', action_required: 'Payout setup needed', pending: 'Provider processing payout', otp: 'Provider approval required', manual_review: 'Payout under provider review', failed: 'Payout failed — admin review', reversed: 'Payout reversed — retry review', successful: 'Bank payout successful' }[b.payoutStatus];
     return `
     <div class="order-card">
       <img class="order-thumb" src="${(b.itemPhotos && b.itemPhotos[0]) || 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2296%22 height=%2276%22%3E%3Crect width=%2296%22 height=%2276%22 fill=%22%23eef1ec%22/%3E%3C/svg%3E'}" alt="">
@@ -2027,6 +2030,7 @@ async function viewBookings() {
           ${side === 'buyer' && b.buyerPurchaseNumber ? `<span>Purchase #${b.buyerPurchaseNumber}</span>` : ''}
           ${b.status === 'active' ? `<span>⏳ ${fmtRemaining(b.remaining)} to pay</span>` : ''}
           ${(b.status === 'paid' || b.status === 'delivered') ? `<span>🔒 escrow</span>` : ''}
+          ${payoutCopy ? `<span>${esc(payoutCopy)}</span>` : ''}
           ${kase ? `<span class="vicx-flag ${kase.status === 'confirmed' ? 'danger' : 'warn'}">${caseLabels[kase.status] || esc(kase.status)}</span>` : ''}
           <button class="text-button" data-msgto="${esc(side === 'buyer' ? b.sellerId : b.buyerId)}" data-msgitem="${esc(b.itemId)}" style="margin-left:6px">💬 Chat</button>
         </div>
@@ -2041,12 +2045,13 @@ async function viewBookings() {
         ${side === 'buyer' && b.status === 'overdue' ? `
           <button class="button button-danger button-small" data-bk="request_refund" data-id="${esc(b.id)}">↩ Request refund from admin</button>
           <p style="font-size:11px;color:var(--muted);margin-top:6px">24 hours have passed since you recorded payment and the item still shows as not delivered. The administrator will review and can refund your escrow.</p>` : ''}
-        ${side === 'buyer' && (b.status === 'paid' || b.status === 'delivered') ? `
+        ${side === 'buyer' && (b.status === 'paid' || b.status === 'delivered') && !payoutPending ? `
           <button class="button button-primary button-small" data-release2="${esc(b.id)}" data-price="${b.price}" data-fee="${b.commission}" data-seller="${b.sellerReceives || (Number(b.price) - Number(b.sellerCommission || b.commission))}" data-seller-fee="${b.sellerCommission || b.commission}" data-total="${b.total}" data-title="${esc(b.itemTitle)}">✅ Confirm received</button>
-          ${!kase ? `<button class="button button-danger button-small" data-report="${esc(b.id)}" data-itemtitle="${esc(b.itemTitle)}">⚠ Report</button>` : ''}` : ''}
+          ${!kase ? `<button class="button button-danger button-small" data-report="${esc(b.id)}" data-itemtitle="${esc(b.itemTitle)}">⚠ Report</button>` : ''}` : payoutPending ? `<span class="status-badge status-active"><i></i>${esc(payoutCopy || 'Payout processing')}</span>` : ''}
         ${side === 'seller' && b.status === 'paid' ? `
           <div style="margin-top:8px">${b.deliveryDetails ? deliveryDetailsHtml(b) : deliveryFormHtml(b)}</div>
           <button class="button button-primary button-small" data-bk="delivered" data-id="${esc(b.id)}">📦 Mark delivered</button>` : ''}
+        ${side === 'seller' && payoutPending ? `<div class="notice-card" style="margin-top:8px"><strong>💳 ${esc(payoutCopy || 'Payout processing')}</strong><p>The buyer confirmed receipt. Your bank payout is not complete until the provider confirms it. Check Wallet for setup or status details.</p></div>` : ''}
         ${side === 'seller' && b.status === 'active' ? `
           <button class="button button-danger button-small" data-bk="decline" data-id="${esc(b.id)}">Decline</button>` : ''}
         ${side === 'buyer' && ['released', 'confirmed'].includes(b.status) ? `<button class="button button-quiet button-small" data-review-booking="${esc(b.id)}" data-review-title="${esc(b.itemTitle)}">⭐ Review seller</button>` : ''}
@@ -2063,7 +2068,7 @@ async function viewBookings() {
     <div class="section-heading"><div><span class="eyebrow"><i></i>Booked by me</span><h2>My bookings</h2></div></div>
     ${mine.length ? mine.map(b => card(b, 'buyer')).join('') : emptyState('🗓️', 'No bookings yet', 'When you book an item it appears here with its 24-hour payment countdown.')}
     <div class="section-heading" style="margin-top:30px"><div><span class="eyebrow"><i></i>Holds on my items</span><h2>Bookings for my items</h2></div></div>
-    ${incoming.length ? incoming.map(b => card(b, 'seller')).join('') : emptyState('📥', 'No bookings on your items yet', 'When a student books your item, confirm their payment here to place the SOLD seal.')}
+    ${incoming.length ? incoming.map(b => card(b, 'seller')).join('') : emptyState('📥', 'No bookings on your items yet', 'When a student books your item, confirm their payment here; delivery and provider-confirmed payout complete the sale.')}
   </div>`;
   $$('[data-bk]').forEach(b => b.onclick = async () => {
     try {
@@ -2200,13 +2205,19 @@ async function viewMessages(r) {
 
 /* ---------------- view: wallet ---------------- */
 async function viewWallet() {
-  const d = await api('/api/wallet');
+  const [d, bankDirectory] = await Promise.all([
+    api('/api/wallet'),
+    api('/api/payout-banks').catch(() => ({ banks: [] }))
+  ]);
   // Keep the wallet screen safe if an older server response is cached.
   d.balance = Number(d.balance || 0);
   d.ledger = Array.isArray(d.ledger) ? d.ledger : [];
   d.withdrawals = Array.isArray(d.withdrawals) ? d.withdrawals : [];
+  d.payouts = Array.isArray(d.payouts) ? d.payouts : [];
   d.escrowHeldBookings = Array.isArray(d.escrowHeldBookings) ? d.escrowHeldBookings : [];
   d.escrowIncoming = Number(d.escrowIncoming || 0);
+  const payoutAccount = d.payoutAccount || null;
+  const bankOptions = Array.isArray(bankDirectory.banks) ? bankDirectory.banks : [];
   const LED = {
     escrow_release: ['🔒 Escrow released', 'ok'], escrow_refund: ['↩ Escrow refunded', 'ok'],
     withdrawal_requested: ['🏧 Withdrawal requested', 'muted'], withdrawal_denied: ['↩ Withdrawal denied — returned', 'muted']
@@ -2216,7 +2227,7 @@ async function viewWallet() {
     <div class="page-intro">
       <span class="eyebrow"><i></i>Escrow wallet</span>
       <h1>My wallet</h1>
-      <p>Money from completed sales lands here after the buyer confirms receipt. Request a withdrawal and the administrator pays it out.</p>
+      <p>Legacy wallet credits and normalized provider payout requests are shown here. A buyer confirmation alone is not proof of a bank credit; only provider-confirmed payout status completes a normalized sale.</p>
     </div>
     <div class="wallet-grid">
       <div class="wallet-card">
@@ -2239,8 +2250,18 @@ async function viewWallet() {
           <div class="escrow-line"><span>${esc(b.title)}</span><b>${naira(b.price)}</b></div>`).join('')}</div>` : '<p class="wallet-sub" style="margin-top:10px">No items in escrow right now.</p>'}
       </div>
     </div>
+    ${d.payoutMigrationApplied ? `<div class="form-card" style="max-width:none;margin-top:18px">
+      <span class="eyebrow"><i></i>Bank payout setup</span>
+      <h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0 8px">Where should CRI send seller payouts?</h2>
+      <p class="muted">Paystack verifies the account before it can receive a payout. CRI stores only the recipient code, account name and last four digits — never the full account number.</p>
+      ${payoutAccount ? `<div class="notice-card" style="margin:12px 0"><strong>Verified recipient</strong><p>${esc(payoutAccount.accountName || 'Account')} · ${esc(payoutAccount.bankName || payoutAccount.bankCode || 'Bank')} · account ending ${esc(payoutAccount.accountNumberLast4 || '—')}</p></div>` : ''}
+      <form id="payoutAccountForm"><div class="form-grid"><div class="form-field"><label for="paBank">Bank</label><select id="paBank" required><option value="">Choose bank</option>${bankOptions.map(bank => `<option value="${esc(bank.code)}" data-bank-name="${esc(bank.name)}" ${payoutAccount && payoutAccount.bankCode === bank.code ? 'selected' : ''}>${esc(bank.name)}</option>`).join('')}</select>${!bankOptions.length ? '<small>Bank list is unavailable until the server has a Paystack key.</small>' : ''}</div><div class="form-field"><label for="paAccount">Account number</label><input id="paAccount" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" placeholder="10-digit account number" required></div><div class="form-actions full-field"><button class="button button-primary" type="submit" ${bankOptions.length ? '' : 'disabled'}>${payoutAccount ? 'Replace verified account' : 'Verify bank account'}</button></div></div></form>
+    </div>` : '<div class="notice-card" style="margin-top:18px"><strong>Bank payout setup is pending</strong><p>The additive payout migration must be applied before this account can receive a provider-confirmed bank payout. Existing wallet records remain unchanged.</p></div>'}
+    ${d.payouts.length ? `
+    <div class="section-heading" style="margin-top:26px"><div><span class="eyebrow"><i></i>Escrow payout requests</span><h2>Bank payout status</h2></div></div>
+    <table class="admin-table" style="margin-bottom:8px"><thead><tr><th>Requested</th><th>Amount</th><th>Status</th><th>Reference</th></tr></thead><tbody>${d.payouts.map(p => `<tr><td>${timeAgo(p.requestedAt || p.createdAt)}</td><td><b>${naira(p.amount)}</b></td><td><span class="status-badge ${p.status === 'successful' ? 'status-confirmed' : ['failed','reversed'].includes(p.status) ? 'status-declined' : 'status-active'}"><i></i>${esc(p.status)}</span>${p.failureMessage ? `<br><small style="color:var(--muted)">${esc(p.failureMessage)}</small>` : ''}</td><td><code>${esc(p.reference || '—')}</code></td></tr>`).join('')}</tbody></table>` : ''}
     ${d.withdrawals.length ? `
-    <div class="section-heading" style="margin-top:26px"><div><span class="eyebrow"><i></i>Payouts</span><h2>My withdrawals</h2></div></div>
+    <div class="section-heading" style="margin-top:26px"><div><span class="eyebrow"><i></i>Legacy wallet withdrawals</span><h2>My withdrawals</h2></div></div>
     <table class="admin-table" style="margin-bottom:8px">
       <thead><tr><th>Requested</th><th>Amount</th><th>Status</th></tr></thead>
       <tbody>${d.withdrawals.map(w => `<tr>
@@ -2257,8 +2278,19 @@ async function viewWallet() {
         <td>${(LED[l.type] || [esc(l.type)])[0]}${l.note ? `<br><small style="color:var(--muted)">${esc(l.note)}</small>` : ''}</td>
         <td style="color:${l.amount >= 0 ? '#2f7a45' : '#a84436'};font-weight:800">${l.amount >= 0 ? '+' : ''}${naira(l.amount)}</td>
       </tr>`).join('')}</tbody>
-    </table>` : emptyState('👛', 'No wallet activity yet', 'When a buyer confirms receiving your item, your earnings appear here.')}
+    </table>` : emptyState('👛', 'No wallet activity yet', 'Provider-confirmed earnings or legacy wallet entries appear here with their audit state.')}
   </div>`;
+  const payoutForm = $('#payoutAccountForm');
+  if (payoutForm) payoutForm.onsubmit = async e => {
+    e.preventDefault();
+    const bank = $('#paBank');
+    const selected = bank && bank.options[bank.selectedIndex];
+    try {
+      await api('/api/payout-account', { method: 'POST', body: { bankCode: bank.value, bankName: selected ? selected.dataset.bankName || selected.textContent : '', accountNumber: $('#paAccount').value.trim() } });
+      toast('Bank account verified. Future payout requests will use this recipient.');
+      viewWallet();
+    } catch (err) { toast(err.message, true); }
+  };
   $('#wdForm').onsubmit = async e => {
     e.preventDefault();
     const amount = Number($('#wdAmt').value);
@@ -2607,6 +2639,7 @@ async function viewAdmin() {
   const [d, fx, dir] = await Promise.all([api('/api/admin/data'), api('/api/vicx/data').catch(() => null), api('/api/directory').catch(() => directory)]);
   const s = d.stats;
   const finance = fx ? fx.finance : { commissionBalance: 0, escrowHeld: 0, withdrawals: [], companyLedger: [] };
+  const payoutMonitor = d.payoutMonitor || { migrationApplied: false, rows: [], transfersEnabled: false, secretConfigured: false };
   const refundRequests = d.refundRequests || [];
   const secBanner = fx && fx.adminDefaultPassword ? `
     <div style="margin:0 0 16px;background:#fdeeee;border:1px solid #f2cec7;color:#a84436;border-radius:14px;padding:14px 17px;font-size:12.5px;line-height:1.55">
@@ -2644,8 +2677,22 @@ async function viewAdmin() {
       </div>
     </div>
 
+    <div class="form-card" style="max-width:none;margin-top:18px;margin-bottom:18px">
+      <span class="eyebrow"><i></i>Escrow and payouts</span>
+      <h2 style="font-size:20px;letter-spacing:-.03em;margin:8px 0">Provider payout control room</h2>
+      <p class="muted">A buyer confirmation creates a payout request; it does not prove that a bank transfer completed. Only a verified Paystack success can move a request to completed.</p>
+      <div class="notice-card" style="margin-top:12px"><strong>${payoutMonitor.migrationApplied ? (payoutMonitor.transfersEnabled && payoutMonitor.secretConfigured ? 'Paystack Transfers are enabled' : 'Bank transfers are gated') : 'Additive payout migration pending'}</strong><p>${payoutMonitor.migrationApplied ? `Migration applied. Secret configured: ${payoutMonitor.secretConfigured ? 'yes' : 'no'} · Transfers enabled: ${payoutMonitor.transfersEnabled ? 'yes' : 'no'}.` : 'The live system is still using the legacy internal-wallet compatibility path. No historical wallet credit is treated as a bank payout.'}</p></div>
+    </div>
+    ${payoutMonitor.rows.length ? `
+    <table class="admin-table" style="margin-bottom:24px"><thead><tr><th>Booking / seller</th><th>Amount</th><th>State</th><th>Provider references</th><th>Action</th></tr></thead><tbody>${payoutMonitor.rows.map(p => `<tr>
+      <td><strong>${esc(p.bookingId || '—')}</strong><br><small style="color:var(--muted)">${esc(p.sellerName || 'Seller')} · ${esc(p.sellerEmail || '')}</small></td>
+      <td><b>${naira(p.amount)}</b></td>
+      <td><span class="status-badge ${p.status === 'successful' ? 'status-confirmed' : ['failed','reversed','wallet_credited'].includes(p.status) ? 'status-declined' : 'status-active'}"><i></i>${esc(p.status)}</span><br><small style="color:var(--muted)">${esc(p.explanation || '')}</small></td>
+      <td><small>Collection: <code>${esc(p.collectionReference || p.paymentReference || '—')}</code></small><br><small>Transfer: <code>${esc(p.reference || p.transferReference || '—')}</code></small></td>
+      <td>${p.id && !String(p.id).startsWith('legacy:') && p.status !== 'successful' ? `<button class="button button-quiet button-small" data-payout-verify="${esc(p.id)}">Verify provider</button>${['failed','reversed','manual_review','action_required'].includes(p.status) ? `<button class="button button-danger button-small" data-payout-retry="${esc(p.id)}">Retry after verification</button>` : ''}` : '<small style="color:var(--muted)">No automatic action</small>'}</td>
+    </tr>`).join('')}</tbody></table>` : '<div class="notice-card" style="margin-bottom:24px"><strong>No payout records yet</strong><p>New payout intents will appear here after the additive migration is applied.</p></div>'}
     ${finance.withdrawals.length ? `
-    <div class="section-heading" style="margin-top:26px"><div><span class="eyebrow"><i></i>Payouts</span><h2>Withdrawal requests</h2><p>Sellers requesting their escrow earnings.</p></div></div>
+    <div class="section-heading" style="margin-top:26px"><div><span class="eyebrow"><i></i>Legacy wallet</span><h2>Withdrawal requests</h2><p>These are internal-wallet withdrawals. Never mark one paid without external provider evidence.</p></div></div>
     <table class="admin-table" style="margin-bottom:10px">
       <thead><tr><th>Requested</th><th>Member</th><th>Amount</th><th>Status</th><th></th></tr></thead>
       <tbody>${finance.withdrawals.map(w => `<tr>
@@ -2738,6 +2785,17 @@ async function viewAdmin() {
     } catch (err) { toast(err.message, true); }
   };
 
+  $$('[data-payout-verify]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Checking…';
+    try { await api('/api/admin/payouts/' + b.dataset.payoutVerify + '/verify', { method: 'POST' }); toast('Provider status checked.'); viewAdmin(); }
+    catch (e) { b.disabled = false; b.textContent = 'Verify provider'; toast(e.message, true); }
+  });
+  $$('[data-payout-retry]').forEach(b => b.onclick = async () => {
+    if (!confirm('CRI will verify Paystack first and will retry only if no successful transfer exists. Continue?')) return;
+    b.disabled = true; b.textContent = 'Verifying…';
+    try { await api('/api/admin/payouts/' + b.dataset.payoutRetry + '/retry', { method: 'POST', body: { confirmation: 'no_successful_transfer' } }); toast('Payout retry submitted with the same reference.'); viewAdmin(); }
+    catch (e) { b.disabled = false; b.textContent = 'Retry after verification'; toast(e.message, true); }
+  });
   $$('[data-wd]').forEach(b => b.onclick = async () => {
     try {
       await api('/api/admin/withdrawals/' + b.dataset.id, { method: 'PATCH', body: { action: b.dataset.wd } });
@@ -2783,7 +2841,7 @@ function viewTerms() {
       <p>List only legal items you truly own, describe them honestly, and price them fairly. Prohibited: stolen goods, counterfeit items, weapons, drugs, and any form of payment scam. Misleading listings will be removed and repeat offenders suspended.</p>
       <h2>4. Commission, escrow and bookings</h2>
       <p>The first <b>three qualifying purchases</b> for each buyer have <b>0% buyer commission</b>. From the fourth purchase onward, the buyer commission is <b>1%</b>. Sellers pay a fixed <b>2.5%</b> commission on marketplace sales. For example, on a ₦10,000 item a buyer within the first three purchases pays ₦10,000; a later buyer pays ₦10,100. In both cases, the seller receives ₦9,750 after escrow release and CRI receives the applicable commission. The buyer count and exact fee split are captured on the booking before payment; historical bookings are never silently repriced.</p>
-      <p>When a buyer books an item, it is reserved for 24 hours. After the buyer records payment, the money is held in escrow: the seller can see payment but cannot withdraw it. The seller must promptly provide a phone number, delivery time and meeting location. The seller is paid only after the buyer confirms receipt. If delivery has not happened within 24 hours of payment, the buyer may request a refund; <b>only an administrator can authorize that refund</b>. Completed purchases are stamped with the official SOLD seal.</p>
+      <p>When a buyer books an item, it is reserved for 24 hours. After the buyer records payment, the money is held in escrow: the seller can see payment but cannot withdraw it. The seller must promptly provide a phone number, delivery time and meeting location. Buyer confirmation creates a payout request; the transaction is completed only after the supported provider confirms the payout. If delivery has not happened within 24 hours of payment, the buyer may request a refund; <b>only an administrator can authorize that refund</b>. Completed purchases are stamped with the official SOLD seal.</p>
       <h2>5. VICX — anti-fraud tracking and disclosure</h2>
       <p>To protect honest students from fraud and misconduct, our <b>VICX</b> system (Verified Identity &amp; Connection eXchange) records, for every account:</p>
       <ul>

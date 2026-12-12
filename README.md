@@ -18,7 +18,7 @@ No installations needed — the server is pure Node.js with zero dependencies.
 
 This production build uses the existing Supabase database, real profiles/listings/bookings, Supabase Storage, server-side sessions, Paystack and VICX. There are no demo credentials in this repository. Configure the administrator through Render environment variables (`ADMIN_EMAIL` and `ADMIN_PASSWORD`) and never commit `.env` or third-party secrets.
 
-Before deploying the nationwide redesign, run `SUPABASE_MIGRATION_V2.sql` in the existing Supabase SQL Editor. Do not run `seed-items.js` against the production project: the marketplace must not fabricate users, reviews, transactions, statistics or listings.
+Before deploying the nationwide redesign, run `SUPABASE_MIGRATION_V2.sql` in the existing Supabase SQL Editor. If enabling normalized provider payouts, also review and run `SUPABASE_PAYOUTS_MIGRATION.sql`; it is additive and does not fabricate or rewrite financial history. Do not run `seed-items.js` against the production project: the marketplace must not fabricate users, reviews, transactions, statistics or listings.
 
 ## Support and complaints
 
@@ -40,14 +40,13 @@ Buyer payments are protected by escrow, exactly as required for a trusted campus
 1. **Buyer pays** → the money is **held in escrow**. The seller *sees* the payment but
    **cannot withdraw it**.
 2. **Seller delivers** the item and taps *“Mark item as delivered.”*
-3. **Buyer confirms receipt** (*“Confirm item received”*) → the escrow splits:
-   **₦price → the seller's wallet**, **₦commission → the company account**, and the
-   item receives the official **SOLD seal**.
-4. **Seller withdraws** from the Wallet page → the admin pays out (Admin → withdrawals).
-5. **Fraud case open?** The escrow **freezes**. If fraud is confirmed, the buyer is
-   **refunded the full amount**; if resolved, the seller is paid.
-6. Escrow does **not** auto-release to the seller. The seller's funds remain held until the
-   buyer confirms receipt; if delivery fails, only an administrator can authorize the
+3. **Buyer confirms receipt** (*“Confirm item received”*) → in the normalized payout mode this creates exactly one seller payout intent and keeps the booking incomplete until the provider confirms the bank transfer. In the pre-migration compatibility mode, the existing server credits the seller's internal CRI wallet; that wallet entry is not evidence of a bank credit.
+4. **Provider-confirmed payout** → only verified Paystack `transfer.success` completes the normalized transaction, credits the company commission ledger and marks the item SOLD. Failed, reversed or inconclusive transfers remain visible to administrators and do not silently disappear.
+5. **Seller withdraws** from the legacy Wallet page only when using the compatibility path; an administrator must not mark a withdrawal paid without external provider evidence.
+6. **Fraud case open?** The escrow **freezes**. If fraud is confirmed, the buyer is
+   **refunded the full amount**; if resolved, the payout follows its auditable state.
+7. Escrow does **not** auto-release to the seller. The seller's funds remain held until the
+   buyer confirms receipt and the provider payout is verified; if delivery fails, only an administrator can authorize the
    non-delivery refund. This preserves the required buyer-confirmed release control.
 
 ## Fraudster location & law-enforcement recovery
