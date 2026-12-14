@@ -131,6 +131,12 @@ html[data-theme="dark"] .page-intro>p{color:#aebdb1}
 @keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-7px)}}
 
 /* ---------- stat cards ---------- */
+.trust-strip{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:16px;padding:10px;background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:0 8px 24px rgba(29,58,43,.035)}
+.trust-item{display:flex;align-items:center;gap:9px;min-width:0;padding:8px 10px;border-right:1px solid var(--line)}
+.trust-item:last-child{border-right:0}
+.trust-icon{display:grid;place-items:center;flex:0 0 30px;width:30px;height:30px;border-radius:10px;background:var(--mint);color:var(--green);font-size:14px;font-weight:900}
+.trust-item b{display:block;color:var(--ink);font-size:11px;line-height:1.1}
+.trust-item small{display:block;margin-top:3px;color:var(--muted);font-size:9.5px;line-height:1.25}
 .home-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:17px;margin-top:22px}
 .stat-card{background:var(--surface);border:1px solid var(--line);border-radius:17px;padding:19px 20px;display:flex;gap:13px;align-items:center}
 .stat-icon{width:44px;height:44px;border-radius:13px;display:grid;place-items:center;background:var(--mint);color:#2f6652;font-size:19px;flex:none}
@@ -525,6 +531,9 @@ html[data-theme="dark"] .policy-card p,html[data-theme="dark"] .policy-card li{c
   .home-hero-inner{grid-template-columns:1fr;padding:34px 26px;min-height:auto}
   .hero-art{display:none}
   .home-hero-search{grid-template-columns:1fr}
+  .trust-strip{grid-template-columns:repeat(2,1fr)}
+  .trust-item:nth-child(2){border-right:0}
+  .trust-item:nth-child(n+3){border-top:1px solid var(--line);padding-top:12px}
   .how-grid{grid-template-columns:1fr}
   .messages-layout{grid-template-columns:1fr}
   .thread-list{max-height:250px;overflow-y:auto}
@@ -535,6 +544,9 @@ html[data-theme="dark"] .policy-card p,html[data-theme="dark"] .policy-card li{c
 @media (max-width:640px){
   .item-grid{grid-template-columns:1fr}
   .home-stats{grid-template-columns:1fr}
+  .trust-strip{grid-template-columns:1fr;padding:8px}
+  .trust-item,.trust-item:nth-child(2),.trust-item:nth-child(n+3){border-right:0;border-top:1px solid var(--line);padding:10px 8px}
+  .trust-item:first-child{border-top:0}
   .form-grid{grid-template-columns:1fr}
   .market-toolbar{grid-template-columns:1fr}
   .photo-picker{grid-template-columns:repeat(3,1fr)}

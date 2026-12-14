@@ -11,6 +11,10 @@ const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
+let webPush = null;
+try { webPush = require('web-push'); } catch (e) {
+  console.warn('web-push is not installed; phone notifications remain disabled until dependencies are installed.');
+}
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
@@ -23,6 +27,25 @@ const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY || '';
 // cause the application to send seller funds to a bank account.
 const PAYSTACK_TRANSFERS_ENABLED = String(process.env.PAYSTACK_TRANSFERS_ENABLED || '').toLowerCase() === 'true';
 const PAYSTACK_TRANSFER_SOURCE = String(process.env.PAYSTACK_TRANSFER_SOURCE || 'balance').trim() || 'balance';
+// Buyer-paid processor fees keep the seller commission attractive without
+// making CRI absorb Paystack's collection fee. These are configurable because
+// provider pricing can change; existing bookings never get repriced.
+const PAYSTACK_COLLECTION_RATE = Math.max(0, Number(process.env.PAYSTACK_COLLECTION_RATE || 1.5));
+const PAYSTACK_COLLECTION_FLAT = Math.max(0, Number(process.env.PAYSTACK_COLLECTION_FLAT || 100));
+const PAYSTACK_COLLECTION_FLAT_WAIVER_BELOW = Math.max(0, Number(process.env.PAYSTACK_COLLECTION_FLAT_WAIVER_BELOW || 2500));
+const PAYSTACK_COLLECTION_CAP = Math.max(0, Number(process.env.PAYSTACK_COLLECTION_CAP || 2000));
+const SELLER_MINIMUM_COMMISSION_NGN = Math.max(0, Number(process.env.SELLER_MINIMUM_COMMISSION_NGN || 0));
+const PAYSTACK_PASS_FEES_TO_BUYER = String(process.env.PAYSTACK_PASS_FEES_TO_BUYER || 'true').toLowerCase() !== 'false';
+// Web Push is opt-in per phone. The public key is safe to expose to browsers;
+// the private key must remain only in Render environment variables.
+const PUSH_VAPID_PUBLIC_KEY = String(process.env.PUSH_VAPID_PUBLIC_KEY || '').trim();
+const PUSH_VAPID_PRIVATE_KEY = String(process.env.PUSH_VAPID_PRIVATE_KEY || '').trim();
+const PUSH_VAPID_SUBJECT = String(process.env.PUSH_VAPID_SUBJECT || 'mailto:classicresourceinnovationltd@gmail.com').trim();
+let PUSH_CONFIGURED = !!(webPush && PUSH_VAPID_PUBLIC_KEY && PUSH_VAPID_PRIVATE_KEY && PUSH_VAPID_SUBJECT);
+if (PUSH_CONFIGURED) {
+  try { webPush.setVapidDetails(PUSH_VAPID_SUBJECT, PUSH_VAPID_PUBLIC_KEY, PUSH_VAPID_PRIVATE_KEY); }
+  catch (e) { PUSH_CONFIGURED = false; console.warn('Invalid Web Push VAPID configuration; phone notifications remain disabled.'); }
+}
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !SUPABASE_ANON_KEY) {
   console.error('!! FATAL: Missing Supabase env vars on Render.');
@@ -137,6 +160,7 @@ const TABLES = {
   freeInterests: 'free_interests',
   itemSaves: 'item_saves',
   notifications: 'notifications',
+  pushSubscriptions: 'push_subscriptions',
   referralEvents: 'referral_events',
   rewardLedger: 'reward_ledger',
   rewardCatalog: 'reward_catalog',
@@ -226,6 +250,65 @@ function writeJson(res, code, data) {
 function fail(res, code, msg) { writeJson(res, code, { error: msg }); }
 function ok(res, data) { writeJson(res, 200, data); }
 function money(n) { return Math.round(Number(n) || 0); }
+
+function paystackCollectionFeeForGross(gross) {
+  const amount = Math.max(0, money(gross));
+  const flat = amount < PAYSTACK_COLLECTION_FLAT_WAIVER_BELOW ? 0 : PAYSTACK_COLLECTION_FLAT;
+  const uncapped = Math.ceil((amount * PAYSTACK_COLLECTION_RATE) / 100 + flat);
+  return PAYSTACK_COLLECTION_CAP > 0 ? Math.min(PAYSTACK_COLLECTION_CAP, uncapped) : uncapped;
+}
+
+function paymentBreakdown(orderTotal) {
+  const net = Math.max(0, money(orderTotal));
+  if (!PAYSTACK_PASS_FEES_TO_BUYER || !net) return { orderTotal: net, paymentAmount: net, paymentFee: 0, paymentFeeModel: 'merchant_absorbed', paymentFeeRate: PAYSTACK_COLLECTION_RATE };
+  // Gross up until the processor fee calculated on the gross amount leaves
+  // the exact CRI order total. The loop is tiny and handles the flat fee/cap.
+  let gross = net;
+  for (let i = 0; i < 12; i += 1) {
+    const next = net + paystackCollectionFeeForGross(gross);
+    if (next === gross) break;
+    gross = next;
+  }
+  const fee = Math.max(0, gross - net);
+  return { orderTotal: net, paymentAmount: gross, paymentFee: fee, paymentFeeModel: 'buyer_pass_through', paymentFeeRate: PAYSTACK_COLLECTION_RATE };
+}
+
+function expectedPaymentAmount(booking) {
+  return Math.max(0, money(booking?.paymentAmount ?? booking?.total ?? 0));
+}
+
+function providerFeeMismatch(booking, tx) {
+  const expected = Number(booking?.paymentFee);
+  const actualKobo = Number(tx?.fees);
+  if (booking?.paymentFeeModel !== 'buyer_pass_through' || !Number.isFinite(expected) || expected < 0 || !Number.isFinite(actualKobo)) return false;
+  // The UI stores whole NGN while Paystack reports kobo; allow one naira of
+  // provider rounding, but never silently accept a different pricing model.
+  return Math.abs(actualKobo - expected * 100) > 100;
+}
+
+async function reservePaymentReference(booking) {
+  const existing = String(booking?.paymentReference || '').trim();
+  if (existing) return existing;
+  const candidate = `cri_${booking.id}_${crypto.randomBytes(5).toString('hex')}`;
+  if (!await payoutSchemaAvailable()) return candidate;
+  try {
+    const claimed = await dbUpdate(TABLES.bookings, `id=eq.${booking.id}&status=eq.active&paymentReference=is.null`, {
+      paymentProvider: 'paystack', paymentReference: candidate, paymentStatus: 'pending', updatedAt: new Date().toISOString()
+    });
+    if (claimed[0]?.paymentReference) return claimed[0].paymentReference;
+    const latest = await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`);
+    if (latest?.paymentReference) return latest.paymentReference;
+  } catch (e) {
+    if (!isMissingSchemaColumnError(e)) throw e;
+  }
+  return candidate;
+}
+
+function sellerCommissionFor(price, rate) {
+  const value = Math.max(0, money(price));
+  if (!value) return 0;
+  return Math.max(feeFor(value, rate), Math.ceil(SELLER_MINIMUM_COMMISSION_NGN));
+}
 
 /* ---------------- passwords & sessions ---------------- */
 function hashPassword(password, salt) {
@@ -352,6 +435,8 @@ function securityHeaders(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  if (isHttps(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=(), payment=()');
   res.setHeader('Content-Security-Policy', [
     "default-src 'self'",
@@ -539,12 +624,35 @@ function safePaymentPayload(tx) {
     reference: x.reference || null,
     status: x.status || null,
     amount: x.amount == null ? null : Number(x.amount),
+    fees: x.fees == null ? null : Number(x.fees),
     currency: x.currency || null,
     channel: x.channel || null,
     paidAt: x.paid_at || x.paidAt || null,
     createdAt: x.created_at || x.createdAt || null,
     metadata: x.metadata && typeof x.metadata === 'object' ? x.metadata : {}
   };
+}
+
+function safeRefundPayload(data) {
+  const x = data && typeof data === 'object' ? data : {};
+  const transaction = x.transaction && typeof x.transaction === 'object' ? x.transaction : {};
+  return {
+    id: x.id == null ? null : String(x.id),
+    reference: x.reference || null,
+    status: x.status || null,
+    amount: x.amount == null ? null : Number(x.amount),
+    deductedAmount: x.deducted_amount == null ? null : Number(x.deducted_amount),
+    currency: x.currency || transaction.currency || null,
+    transactionReference: transaction.reference || (typeof x.transaction === 'string' ? x.transaction : null),
+    expectedAt: x.expected_at || null,
+    refundedAt: x.refunded_at || null,
+    reason: x.reason || null
+  };
+}
+
+function normalizedRefundStatus(value) {
+  const status = String(value || '').toLowerCase();
+  return ['pending', 'processing', 'needs-attention', 'processed', 'failed'].includes(status) ? status : 'manual_review';
 }
 
 function safeProviderError(error) {
@@ -638,17 +746,33 @@ async function companyLedgerAddOnce(type, amount, note, key = null) {
 async function settleSuccessfulPayout(payout, providerData, eventType = 'transfer.success', providerEventId = null, actorId = null) {
   const current = await dbFindOne(TABLES.payouts, `id=eq.${payout.id}`);
   if (!current) return null;
+  const bookingBeforeSettlement = await dbFindOne(TABLES.bookings, `id=eq.${current.bookingId}`);
+  const refundOpen = current.status === 'refunded' || (bookingBeforeSettlement && ['pending', 'processing', 'needs-attention', 'processed', 'failed', 'manual_review'].includes(String(bookingBeforeSettlement.refundStatus || '')));
+  if (refundOpen) {
+    const at = new Date().toISOString();
+    const reason = 'A provider transfer success arrived while a provider refund was open or inconclusive; manual reconciliation is required.';
+    await dbUpdate(TABLES.payouts, `id=eq.${current.id}&status=neq.successful`, { status: 'manual_review', providerStatus: 'success', providerResponse: safeProviderPayload(providerData), failureCode: 'refund_race', failureMessage: reason, lastCheckedAt: at, updatedAt: at });
+    await dbUpdate(TABLES.bookings, `id=eq.${current.bookingId}&status=neq.refunded`, { payoutStatus: 'manual_review', payoutFailureReason: reason, updatedAt: at });
+    await payoutEventOnce({ payoutId: current.id, bookingId: current.bookingId, providerEventId, eventType: 'transfer.success.refund_race', status: 'processed', payload: { ...safeProviderPayload(providerData), reason }, actorId });
+    if (providerEventId) await payoutEventProcessed(providerEventId);
+    await notifyAdmins('payment', 'Transfer/refund race requires review', `Paystack reported transfer success for payout ${current.id} while booking ${current.bookingId} had a refund in progress. No automatic completion was applied.`, { bookingId: current.bookingId, payoutId: current.id, dedupeKey: `transfer-refund-race:${current.id}:${providerEventId || 'unknown'}` });
+    return await dbFindOne(TABLES.payouts, `id=eq.${current.id}`);
+  }
   if (current.status === 'successful' && current.completedAt) {
     if (providerEventId) await payoutEventProcessed(providerEventId);
     return current;
   }
   const at = new Date().toISOString();
   const safe = safeProviderPayload(providerData);
-  await dbUpdate(TABLES.payouts, `id=eq.${current.id}`, {
+  const claimed = await dbUpdate(TABLES.payouts, `id=eq.${current.id}&completedAt=is.null`, {
     status: 'successful', providerStatus: 'success', providerResponse: safe,
     providerTransferId: safe.id, providerTransferCode: safe.transferCode || current.providerTransferCode,
     completedAt: at, lastCheckedAt: at, failureCode: null, failureMessage: null, updatedAt: at
   });
+  if (!claimed.length) {
+    if (providerEventId) await payoutEventProcessed(providerEventId);
+    return await dbFindOne(TABLES.payouts, `id=eq.${current.id}`);
+  }
   await dbUpdate(TABLES.bookings, `id=eq.${current.bookingId}`, payoutBookingPatch('successful', at));
   await dbUpdate(TABLES.items, `id=eq.${(await dbFindOne(TABLES.bookings, `id=eq.${current.bookingId}`))?.itemId || ''}&status=eq.booked`, { status: 'sold', updatedAt: at });
   const booking = await dbFindOne(TABLES.bookings, `id=eq.${current.bookingId}`);
@@ -704,6 +828,8 @@ async function initiatePaystackPayout(payout, account, actorId = null, retry = f
     return markPayoutActionRequired(payout, 'The seller has not saved a verified Paystack bank recipient.', actorId);
   }
   if (['successful', 'pending', 'otp'].includes(payout.status) && !retry) return payout;
+  const accountPatch = { recipientCode: account.recipientCode, accountName: account.accountName || null, accountNumberLast4: account.accountNumberLast4 || null, updatedAt: new Date().toISOString() };
+  await dbUpdate(TABLES.payouts, `id=eq.${payout.id}`, accountPatch);
   const attemptCount = Number(payout.attemptCount || 0) + 1;
   try {
     const result = await paystackRequest('POST', '/transfer', {
@@ -751,25 +877,28 @@ async function queuePayoutForBooking(bookingId, how, actorId = null) {
   if (!await payoutSchemaAvailable()) return null;
   const booking = await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`);
   if (!booking) return null;
-  const sellerCommission = Number(booking.sellerCommission ?? Math.round(Number(booking.price || 0) * 0.05));
+  const sellerCommission = Number(booking.sellerCommission ?? sellerCommissionFor(booking.price, Number(booking.commissionRate ?? DEFAULT_PRICING.sellerRate)));
   const amount = Math.max(0, Number(booking.price || 0) - sellerCommission);
   if (!amount) throw new Error('This booking has no payable seller amount.');
+  const account = await dbFindOne(TABLES.payoutAccounts, `profileId=eq.${booking.sellerId}&provider=eq.paystack&status=eq.active`);
   let payout = await dbFindOne(TABLES.payouts, `bookingId=eq.${booking.id}`);
   if (!payout) {
     const reference = `cri_payout_${crypto.randomUUID().replace(/-/g, '')}`;
     const rows = await dbInsert(TABLES.payouts, {
       bookingId: booking.id, sellerId: booking.sellerId, provider: 'paystack', currency: 'NGN', amount,
-      status: 'queued', reference, idempotencyKey: reference, requestedAt: new Date().toISOString(),
-      createdBy: actorId, updatedAt: new Date().toISOString()
+      status: 'queued', reference, idempotencyKey: reference,
+      recipientCode: account?.recipientCode || null, accountName: account?.accountName || null, accountNumberLast4: account?.accountNumberLast4 || null,
+      requestedAt: new Date().toISOString(), createdBy: actorId, updatedAt: new Date().toISOString()
     });
     payout = rows[0];
     await payoutEventOnce({ payoutId: payout.id, bookingId: booking.id, providerEventId: `app:release-request:${booking.id}`, eventType: 'buyer.confirmed_receipt', status: 'processed', payload: { method: how, amount }, actorId });
   }
-  if (payout.status === 'successful') return payout;
+  if (payout.status === 'successful') {
+    return payout.completedAt ? payout : settleSuccessfulPayout(payout, payout.providerResponse || {}, 'application.payout.reconcile', `app:transfer-reconcile:${payout.id}`, actorId);
+  }
   const requestedAt = new Date().toISOString();
   await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { escrowStatus: 'release_requested', payoutStatus: payout.status || 'queued', payoutRequestedAt: requestedAt, releaseRequestedAt: requestedAt, updatedAt: requestedAt });
   if (['pending', 'otp', 'manual_review', 'failed', 'reversed', 'action_required'].includes(payout.status)) return payout;
-  const account = await dbFindOne(TABLES.payoutAccounts, `profileId=eq.${booking.sellerId}&provider=eq.paystack&status=eq.active`);
   if (!PAYSTACK_SECRET_KEY || !PAYSTACK_TRANSFERS_ENABLED) return markPayoutActionRequired(payout, 'Paystack Transfers are not enabled. No bank transfer was attempted.', actorId);
   if (!account) return markPayoutActionRequired(payout, 'The seller must save a verified Paystack bank recipient before the payout can be sent.', actorId);
   return initiatePaystackPayout(payout, account, actorId, false);
@@ -779,7 +908,7 @@ async function legacyReleaseEscrow(bookingId, how) {
   const bk = await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`);
   if (!bk) return;
   // Compatibility path used only before SUPABASE_PAYOUTS_MIGRATION.sql is applied.
-  const sellerCommission = Number(bk.sellerCommission ?? Math.round(Number(bk.price || 0) * 0.05));
+  const sellerCommission = Number(bk.sellerCommission ?? sellerCommissionFor(bk.price, Number(bk.commissionRate ?? DEFAULT_PRICING.sellerRate)));
   await dbUpdate(TABLES.bookings, `id=eq.${bookingId}`, { status: 'released', releasedAt: new Date().toISOString(), releaseMethod: how, updatedAt: new Date().toISOString() });
   await ledgerAdd(bk.sellerId, 'escrow_release', Number(bk.price || 0), `Escrow released — ${how}`);
   if (sellerCommission) await ledgerAdd(bk.sellerId, 'seller_commission', -sellerCommission, `Seller commission — booking ${bookingId}`);
@@ -800,37 +929,54 @@ async function releaseEscrow(bookingId, how, actorId = null) {
 
 async function markBookingPaidFromPaystack(booking, tx, reference, req = null, providerEventId = null, eventType = 'charge.success') {
   if (!booking) return null;
-  const alreadyPaid = ['paid', 'delivered', 'released', 'confirmed'].includes(booking.status);
+  const providerReference = String(reference || tx?.reference || '').slice(0, 180);
+  const blockedTerminal = ['refunded', 'cancelled', 'declined'].includes(String(booking.status || '').toLowerCase()) || booking.paymentStatus === 'refunded';
+  const alreadyPaid = ['paid', 'delivered', 'released', 'confirmed', 'refunded', 'cancelled', 'declined'].includes(booking.status) || ['paid', 'refunded'].includes(booking.paymentStatus);
   const paidAt = tx && (tx.paid_at || tx.paidAt) ? new Date(tx.paid_at || tx.paidAt) : new Date();
   const paidIso = Number.isNaN(paidAt.getTime()) ? new Date().toISOString() : paidAt.toISOString();
   const ready = await payoutSchemaAvailable();
   const patch = {
     status: alreadyPaid ? booking.status : 'paid',
-    paidAt: booking.paidAt || paidIso,
-    deliveryDeadline: booking.deliveryDeadline || new Date(new Date(booking.paidAt || paidIso).getTime() + 24 * 3600 * 1000).toISOString(),
+    paidAt: booking.paidAt || (blockedTerminal ? null : paidIso),
+    deliveryDeadline: booking.deliveryDeadline || (blockedTerminal ? null : new Date(new Date(booking.paidAt || paidIso).getTime() + 24 * 3600 * 1000).toISOString()),
     updatedAt: paidIso
   };
   if (ready) Object.assign(patch, {
-    paymentProvider: 'paystack', paymentReference: String(reference || tx.reference || '').slice(0, 180),
-    paymentStatus: 'paid', paymentVerifiedAt: paidIso, escrowStatus: 'held',
+    paymentProvider: booking.paymentProvider || 'paystack',
+    paymentReference: booking.paymentReference || providerReference,
+    paymentStatus: booking.paymentStatus === 'refunded' ? 'refunded' : 'paid',
+    paymentVerifiedAt: booking.paymentVerifiedAt || paidIso,
+    escrowStatus: booking.escrowStatus || (blockedTerminal ? 'payment_received_after_closure' : 'held'),
     payoutStatus: booking.payoutStatus || null
   });
-  await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, patch);
+  if (ready && await supportsPaymentFeeColumns() && booking.paymentAmount == null && tx.amount != null) {
+    patch.paymentAmount = Math.round(Number(tx.amount) / 100);
+  }
+  let newlyPaid = !alreadyPaid && !blockedTerminal;
+  if (newlyPaid) {
+    const claimed = await dbUpdate(TABLES.bookings, `id=eq.${booking.id}&status=eq.active`, patch);
+    newlyPaid = claimed.length > 0;
+  } else {
+    await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, patch);
+  }
   if (ready) {
-    const eventId = providerEventId || `verify:${String(reference || tx.reference || booking.id).slice(0, 160)}`;
+    const eventId = providerEventId || `verify:${String(providerReference || booking.id).slice(0, 160)}`;
     await paymentEventOnce({
       bookingId: booking.id, providerEventId: eventId, eventType,
-      reference: String(reference || tx.reference || '').slice(0, 180),
+      reference: providerReference,
       providerTransactionId: tx.id == null ? null : String(tx.id), status: 'processed',
       amount: tx.amount == null ? null : Number(tx.amount), currency: tx.currency || 'NGN',
       payload: safePaymentPayload(tx)
     });
     await paymentEventProcessed(eventId, 'processed');
   }
-  if (!alreadyPaid) {
+  if (newlyPaid) {
     await notify(booking.sellerId, 'payment', 'Payment received in escrow', 'The buyer completed payment for your listing. Provide safe delivery details and mark the item delivered when ready.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `payment:${booking.id}` });
     await notify(booking.buyerId, 'payment', 'Payment received', 'Your payment was verified and is protected in CRI escrow until you confirm receipt.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `payment-buyer:${booking.id}` });
-    if (req) await logVicx(booking.buyerId, (await dbFindOne(TABLES.profiles, `id=eq.${booking.buyerId}`))?.email || 'unknown', 'payment_verified', req, `Paystack ${reference}`);
+    if (req) await logVicx(booking.buyerId, (await dbFindOne(TABLES.profiles, `id=eq.${booking.buyerId}`))?.email || 'unknown', 'payment_verified', req, `Paystack ${providerReference}`);
+  }
+  if (blockedTerminal || (booking.paymentReference && providerReference && booking.paymentReference !== providerReference)) {
+    await notifyAdmins('payment', 'Paystack payment needs reconciliation', `A successful Paystack charge ${providerReference || 'without a reference'} was received for booking ${booking.id}, but the booking is already closed or has another payment reference. No additional release was created.`, { bookingId: booking.id, dedupeKey: `payment-reconciliation:${booking.id}:${providerReference}` });
   }
   return await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`);
 }
@@ -861,20 +1007,43 @@ async function handlePaystackWebhook(req, res) {
     const booking = bookingId ? await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`) : (reference ? await dbFindOne(TABLES.bookings, `paymentReference=eq.${encodeURIComponent(reference)}`) : null);
     const prior = await optionalFindOne(TABLES.paymentEvents, `providerEventId=eq.${encodeURIComponent(eventId)}`);
     if (prior && prior.processedAt) return ok(res, { received: true, duplicate: true });
-    const validAmount = booking && Number(data.amount) === Number(booking.total) * 100 && String(data.currency || 'NGN') === 'NGN';
+    const validAmount = booking && Number(data.amount) === expectedPaymentAmount(booking) * 100 && String(data.currency || 'NGN') === 'NGN';
+    const feeMismatch = validAmount && providerFeeMismatch(booking, data);
     await paymentEventOnce({
       bookingId: booking?.id || null, providerEventId: eventId, eventType: type, reference,
-      providerTransactionId: data.id == null ? null : String(data.id), status: validAmount ? 'received' : 'rejected',
+      providerTransactionId: data.id == null ? null : String(data.id), status: validAmount && !feeMismatch ? 'received' : feeMismatch ? 'fee_mismatch' : 'rejected',
       amount: data.amount == null ? null : Number(data.amount), currency: data.currency || null,
       payload: safePaymentPayload(data)
     });
-    if (type === 'charge.success' && validAmount) {
+    if (type === 'charge.success' && validAmount && !feeMismatch) {
       await markBookingPaidFromPaystack(booking, data, reference, null, eventId, type);
       await paymentEventProcessed(eventId, 'processed');
     } else {
-      await paymentEventProcessed(eventId, validAmount ? 'processed' : 'rejected');
+      await paymentEventProcessed(eventId, feeMismatch ? 'fee_mismatch' : type === 'charge.failed' ? 'failed' : validAmount ? 'processed' : 'rejected');
+      if (feeMismatch) await notifyAdmins('payment', 'Paystack fee mismatch requires review', `Paystack reported a collection fee different from the stored checkout fee for booking ${booking.id}. Payment was not released into the normal escrow flow.`, { bookingId: booking.id, dedupeKey: `payment-fee-mismatch:${booking.id}:${eventId}` });
     }
     return ok(res, { received: true });
+  }
+
+  if (['refund.pending', 'refund.processing', 'refund.needs-attention', 'refund.processed', 'refund.failed'].includes(type)) {
+    const refundData = { ...data, status: data.status || type.slice('refund.'.length) };
+    const safe = safeRefundPayload(refundData);
+    let bookingByRefund = null;
+    if (safe.reference && await supportsRefundColumns()) bookingByRefund = await dbFindOne(TABLES.bookings, `refundReference=eq.${encodeURIComponent(String(safe.reference))}`);
+    const booking = bookingByRefund || (safe.transactionReference
+      ? await dbFindOne(TABLES.bookings, `paymentReference=eq.${encodeURIComponent(String(safe.transactionReference))}`)
+      : null);
+    const prior = await optionalFindOne(TABLES.paymentEvents, `providerEventId=eq.${encodeURIComponent(eventId)}`);
+    if (prior && prior.processedAt) return ok(res, { received: true, duplicate: true });
+    await paymentEventOnce({ bookingId: booking?.id || null, providerEventId: eventId, eventType: type, reference: safe.reference || safe.transactionReference, providerTransactionId: safe.transactionReference, status: normalizedRefundStatus(safe.status), amount: safe.amount, currency: safe.currency || 'NGN', payload: safe });
+    if (booking && await supportsRefundColumns()) {
+      await applyProviderRefundState(booking, refundData, booking.refundReason || 'Provider refund update');
+      await paymentEventProcessed(eventId, normalizedRefundStatus(safe.status));
+      return ok(res, { received: true, matched: true });
+    }
+    await paymentEventProcessed(eventId, 'unmatched');
+    await notifyAdmins('payment', 'Unmatched Paystack refund webhook', `Paystack sent ${type} for refund ${safe.reference || safe.id || 'unknown'}, but CRI has no reconciled booking/refund record.`, { dedupeKey: `unmatched-refund:${eventId}` });
+    return ok(res, { received: true, matched: false });
   }
 
   if (['transfer.success', 'transfer.failed', 'transfer.reversed'].includes(type)) {
@@ -1060,17 +1229,136 @@ async function preparePayoutForRefund(bookingId) {
   }
 }
 
+async function completeProviderRefund(booking, refundData, resolvedBy = null) {
+  if (!booking || !await supportsRefundColumns()) return null;
+  const current = await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`);
+  if (!current) return null;
+  if (current.paymentStatus === 'refunded' && current.refundStatus === 'processed') return current;
+  const safe = safeRefundPayload(refundData);
+  const at = new Date().toISOString();
+  const patch = {
+    status: 'refunded', paymentStatus: 'refunded', escrowStatus: 'refund_completed', payoutStatus: null,
+    refundStatus: 'processed', refundProviderId: safe.id || current.refundProviderId || null,
+    refundReference: current.refundReference || safe.reference || null,
+    refundCompletedAt: current.refundCompletedAt || at, refundFailureReason: null,
+    refundReason: current.refundReason || 'Provider refund processed', updatedAt: at
+  };
+  if (resolvedBy) { patch.refundResolvedBy = resolvedBy; patch.refundResolvedAt = at; }
+  const claimed = await dbUpdate(TABLES.bookings, `id=eq.${current.id}&status=neq.refunded`, patch);
+  if (!claimed.length) return await dbFindOne(TABLES.bookings, `id=eq.${current.id}`);
+  const eventId = `refund:processed:${safe.id || safe.reference || current.id}`.slice(0, 180);
+  await paymentEventOnce({ bookingId: current.id, providerEventId: eventId, eventType: 'refund.processed', reference: safe.reference || current.refundReference || current.paymentReference, providerTransactionId: safe.transactionReference, status: 'processed', amount: safe.amount, currency: safe.currency || 'NGN', payload: safe });
+  await paymentEventProcessed(eventId, 'processed');
+  await notify(current.buyerId, 'payment', 'Paystack refund processed', 'Your authorized refund was processed by Paystack. The provider or your bank may take additional time to return the funds to the original payment method.', { bookingId: current.id, itemId: current.itemId, dedupeKey: `provider-refund-processed:${current.id}` });
+  await notify(current.sellerId, 'transaction', 'Booking refunded', 'This booking was refunded under the CRI dispute process. No seller payout was completed.', { bookingId: current.id, itemId: current.itemId, dedupeKey: `escrow-refund-seller:${current.id}` });
+  return await dbFindOne(TABLES.bookings, `id=eq.${current.id}`);
+}
+
+async function applyProviderRefundState(booking, refundData, why, resolvedBy = null) {
+  if (!booking || !await supportsRefundColumns()) return null;
+  const safe = safeRefundPayload(refundData);
+  const state = normalizedRefundStatus(safe.status);
+  if (state === 'processed') return completeProviderRefund(booking, refundData, resolvedBy);
+  const at = new Date().toISOString();
+  const paymentStatus = ['pending', 'processing', 'needs-attention'].includes(state) ? 'refund_pending' : booking.paymentStatus || 'paid';
+  const escrowStatus = ['failed', 'needs-attention', 'manual_review'].includes(state) ? 'refund_review' : 'refund_requested';
+  const patch = {
+    status: booking.status === 'refunded' ? booking.status : 'refund_requested',
+    paymentStatus, escrowStatus, payoutStatus: null,
+    refundStatus: state, refundProviderId: safe.id || booking.refundProviderId || null,
+    refundReference: booking.refundReference || safe.reference || null,
+    refundRequestedAt: booking.refundRequestedAt || at,
+    refundFailureReason: state === 'failed' || state === 'needs-attention' || state === 'manual_review' ? (safe.reason || why || 'Provider refund requires review') : null,
+    refundReason: why || booking.refundReason || 'Authorized provider refund', updatedAt: at
+  };
+  if (resolvedBy) { patch.refundResolvedBy = resolvedBy; patch.refundResolvedAt = at; }
+  await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, patch);
+  const eventId = `refund:${state}:${safe.id || safe.reference || booking.id}`.slice(0, 180);
+  await paymentEventOnce({ bookingId: booking.id, providerEventId: eventId, eventType: `refund.${state}`, reference: safe.reference || booking.refundReference || booking.paymentReference, providerTransactionId: safe.transactionReference, status: state, amount: safe.amount, currency: safe.currency || 'NGN', payload: safe });
+  await paymentEventProcessed(eventId, state);
+  if (['pending', 'processing'].includes(state)) {
+    await notify(booking.buyerId, 'payment', 'Refund requested from Paystack', 'Your authorized refund is with Paystack. The funds will return to the original payment method after provider processing.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `provider-refund-status:${booking.id}:${state}` });
+  }
+  if (state === 'failed' || state === 'needs-attention' || state === 'manual_review') {
+    await notifyAdmins('payment', 'Paystack refund needs review', `Paystack refund for booking ${booking.id} is ${state}. No wallet credit was created and no seller payout was completed.`, { bookingId: booking.id, dedupeKey: `provider-refund-review:${booking.id}:${state}` });
+    await notify(booking.buyerId, 'payment', 'Refund needs CRI review', 'Paystack could not complete the refund automatically. CRI support must reconcile the provider status before any retry.', { bookingId: booking.id, itemId: booking.itemId, dedupeKey: `provider-refund-buyer-review:${booking.id}:${state}` });
+  }
+  return await dbFindOne(TABLES.bookings, `id=eq.${booking.id}`);
+}
+
+async function requestProviderRefund(booking, why, resolvedBy = null) {
+  if (!await supportsRefundColumns()) throw new Error('Provider refunds require SUPABASE_REFUNDS_MIGRATION.sql before any refund is authorized.');
+  if (!PAYSTACK_SECRET_KEY) throw new Error('Paystack is not configured; no provider refund was attempted.');
+  if (!booking.paymentReference) throw new Error('The Paystack collection reference is missing; provider refund requires administrator reconciliation.');
+  const refundReference = booking.refundReference || `cri_refund_${String(booking.id).replace(/-/g, '')}`;
+  const rawExistingState = String(booking.refundStatus || '').toLowerCase();
+  const existingState = rawExistingState ? normalizedRefundStatus(rawExistingState) : null;
+  if (['pending', 'processing', 'needs-attention'].includes(existingState)) return await applyProviderRefundState(booking, { reference: refundReference, status: existingState }, why, resolvedBy);
+  if (['failed', 'manual_review', 'processed'].includes(existingState)) throw new Error(`Refund ${refundReference} is ${existingState}; verify the provider record before any retry.`);
+  const requestAt = new Date().toISOString();
+  await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: booking.status === 'refunded' ? booking.status : 'refund_requested', escrowStatus: 'refund_review', payoutStatus: null, refundReference, refundStatus: 'manual_review', refundFailureReason: 'Refund request started; awaiting provider response.', refundReason: why || 'Authorized provider refund', updatedAt: requestAt });
+  await preparePayoutForRefund(booking.id);
+  await paymentEventOnce({ bookingId: booking.id, providerEventId: `refund:request:${refundReference}`.slice(0, 180), eventType: 'refund.requested', reference: refundReference, status: 'received', amount: expectedPaymentAmount(booking) * 100, currency: 'NGN', payload: { reference: refundReference, transactionReference: booking.paymentReference, reason: why || 'Authorized provider refund' } });
+  let result;
+  try {
+    result = await paystackRequest('POST', '/refund', {
+      transaction: booking.paymentReference,
+      amount: expectedPaymentAmount(booking) * 100,
+      currency: 'NGN',
+      reference: refundReference,
+      customer_note: 'CRI Campus Thrift Hub authorized refund',
+      merchant_note: String(why || 'CRI authorized refund').slice(0, 180)
+    });
+  } catch (e) {
+    // A timeout or 409 is not proof that no refund exists. A deterministic
+    // reference allows a later administrator reconciliation without creating a
+    // second refund request.
+    if (e.statusCode === 409 || /already exists/i.test(String(e.message || ''))) {
+      const lookup = await paystackRequest('GET', `/refund?reference=${encodeURIComponent(refundReference)}`);
+      const row = Array.isArray(lookup.data) ? lookup.data[0] : lookup.data;
+      if (row) return applyProviderRefundState(booking, { ...row, reference: row.reference || refundReference }, why, resolvedBy);
+    }
+    if (await supportsRefundColumns()) {
+      await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'refund_requested', escrowStatus: 'refund_review', refundStatus: 'manual_review', refundReference, refundFailureReason: safeProviderError(e), refundReason: why || 'Authorized provider refund', updatedAt: new Date().toISOString() });
+      await paymentEventOnce({ bookingId: booking.id, providerEventId: `refund:request-unknown:${refundReference}`.slice(0, 180), eventType: 'refund.request_unknown', reference: refundReference, status: 'manual_review', amount: expectedPaymentAmount(booking) * 100, currency: 'NGN', payload: { reason: safeProviderError(e) } });
+    }
+    throw new Error(`Provider refund response is inconclusive; verify refund ${refundReference} in Paystack before retrying.`);
+  }
+  return applyProviderRefundState(booking, { ...(result.data || {}), reference: (result.data && result.data.reference) || refundReference }, why, resolvedBy);
+}
+
+async function verifyProviderRefund(booking, actorId = null) {
+  if (!booking || !await supportsRefundColumns()) throw new Error('Provider refund audit migration is not applied.');
+  if (!PAYSTACK_SECRET_KEY) throw new Error('Paystack is not configured on the server.');
+  if (!booking.refundReference) throw new Error('No provider refund reference exists for this booking.');
+  const result = await paystackRequest('GET', `/refund?reference=${encodeURIComponent(booking.refundReference)}`);
+  const row = Array.isArray(result.data) ? result.data[0] : result.data;
+  if (!row) {
+    const at = new Date().toISOString();
+    await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { refundStatus: 'manual_review', escrowStatus: 'refund_review', refundFailureReason: 'Paystack returned no refund record for the stored reference.', updatedAt: at });
+    await paymentEventOnce({ bookingId: booking.id, providerEventId: `refund:verify:not-found:${booking.refundReference}`.slice(0, 180), eventType: 'refund.verify.not_found', reference: booking.refundReference, status: 'manual_review', amount: expectedPaymentAmount(booking) * 100, currency: 'NGN', payload: { reference: booking.refundReference, status: 'not_found' } });
+    throw new Error('Paystack returned no refund record for the stored reference; manual reconciliation is required.');
+  }
+  return applyProviderRefundState(booking, row, booking.refundReason || 'Administrator verified provider refund', actorId);
+}
+
 async function refundEscrow(bookingId, why, resolvedBy = null) {
   const bk = await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`);
-  if (!bk) return;
+  if (!bk) return null;
+  const providerPayment = String(bk.paymentProvider || '').toLowerCase() === 'paystack' && !!bk.paymentReference;
+  // Provider refunds claim the booking before touching a local payout row. This
+  // closes the transfer/refund race window: a concurrent transfer webhook sees
+  // refundStatus=manual_review and fails closed instead of settling the seller.
+  if (providerPayment) return requestProviderRefund(bk, why, resolvedBy);
   await preparePayoutForRefund(bookingId);
   const patch = { status: 'refunded', updatedAt: new Date().toISOString(), refundReason: why || 'fraud case' };
   if (await payoutSchemaAvailable()) Object.assign(patch, { paymentStatus: 'refunded', escrowStatus: 'refund_completed', payoutStatus: null });
   if (resolvedBy) { patch.refundResolvedBy = resolvedBy; patch.refundResolvedAt = new Date().toISOString(); }
   await dbUpdate(TABLES.bookings, `id=eq.${bookingId}`, patch);
-  await ledgerAdd(bk.buyerId, 'escrow_refund', Number(bk.total || 0), `Escrow refunded — ${why || 'fraud case'}`);
-  await notify(bk.buyerId, 'payment', 'Escrow refunded', 'Your authorized refund has been credited to your CRI wallet.', { bookingId, itemId: bk.itemId, dedupeKey: `escrow-refund-buyer:${bookingId}` });
+  await ledgerAdd(bk.buyerId, 'escrow_refund', expectedPaymentAmount(bk), `Escrow released to buyer wallet — ${why || 'fraud case'}`);
+  await notify(bk.buyerId, 'payment', 'Escrow refunded to CRI wallet', 'This compatibility-flow refund was credited to your CRI wallet. Paystack payments are returned through Paystack, not an internal wallet.', { bookingId, itemId: bk.itemId, dedupeKey: `escrow-refund-buyer:${bookingId}` });
   await notify(bk.sellerId, 'transaction', 'Booking refunded', 'This booking was refunded under the CRI dispute process. Contact support if you need help reviewing it.', { bookingId, itemId: bk.itemId, dedupeKey: `escrow-refund-seller:${bookingId}` });
+  return await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`);
 }
 
 /* ---------------- image/video upload to Supabase Storage ---------------- */
@@ -1105,7 +1393,7 @@ async function saveDataUrl(dataUrl, bucket = 'item-photos') {
 const PORT = process.env.PORT || 3000;
 const MAX_BODY = 100 * 1024 * 1024;
 const MAX_PHOTOS = 4;
-const TNC_VERSION = '2.0';
+const TNC_VERSION = '3.0';
 const ESCROW_AUTO_RELEASE_MS = 72 * 3600 * 1000;
 const BOOKING_MS = 24 * 3600 * 1000;
 
@@ -1166,6 +1454,28 @@ async function getPricing() {
 }
 
 let bookingPurchaseNumberSupported = null;
+let paymentFeeColumnsSupported = null;
+let refundColumnsSupported = null;
+async function supportsPaymentFeeColumns() {
+  if (paymentFeeColumnsSupported !== null) return paymentFeeColumnsSupported;
+  try {
+    await sb.select(TABLES.bookings, 'select=payment_amount,payment_fee,payment_fee_model,payment_fee_rate&limit=1');
+    paymentFeeColumnsSupported = true;
+  } catch (e) {
+    paymentFeeColumnsSupported = false;
+  }
+  return paymentFeeColumnsSupported;
+}
+async function supportsRefundColumns() {
+  if (refundColumnsSupported !== null) return refundColumnsSupported;
+  try {
+    await sb.select(TABLES.bookings, 'select=refund_status,refund_reference,refund_provider_id,refund_requested_at,refund_completed_at,refund_failure_reason&limit=1');
+    refundColumnsSupported = true;
+  } catch (e) {
+    refundColumnsSupported = false;
+  }
+  return refundColumnsSupported;
+}
 async function supportsBookingPurchaseNumber() {
   if (bookingPurchaseNumberSupported !== null) return bookingPurchaseNumberSupported;
   try {
@@ -1360,6 +1670,94 @@ async function notificationUpdate(filter, body) {
     return [];
   }
 }
+let pushSubscriptionTableAvailable = null;
+function missingPushSubscriptionTable(err) {
+  return !!err && (err.supabaseCode === 'PGRST205' || /PGRST205|relation .*push_subscriptions.* does not exist|Could not find the table ['\"]?public\.push_subscriptions/i.test(String(err.supabaseBody || err.message || '')));
+}
+async function pushSubscriptionSchemaAvailable() {
+  if (pushSubscriptionTableAvailable !== null) return pushSubscriptionTableAvailable;
+  try {
+    await dbFind(TABLES.pushSubscriptions, 'limit=1', 'id');
+    pushSubscriptionTableAvailable = true;
+  } catch (e) {
+    if (missingPushSubscriptionTable(e)) {
+      pushSubscriptionTableAvailable = false;
+      return false;
+    }
+    throw e;
+  }
+  return pushSubscriptionTableAvailable;
+}
+function normalizePushSubscription(input, req) {
+  const source = input && typeof input === 'object' ? input : {};
+  const endpoint = String(source.endpoint || '').trim();
+  if (!endpoint || endpoint.length > 2048) throw new Error('Push subscription endpoint is invalid.');
+  let parsed;
+  try { parsed = new URL(endpoint); } catch (e) { throw new Error('Push subscription endpoint is invalid.'); }
+  const hostname = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const privateEndpoint = /^(localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|::1)$/.test(hostname) || /^10\./.test(hostname) || /^192\.168\./.test(hostname) || /^172\.(1[6-9]|2\d|3[01])\./.test(hostname);
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || privateEndpoint) {
+    throw new Error('Push subscription endpoint is not allowed.');
+  }
+  const keys = source.keys && typeof source.keys === 'object' ? source.keys : {};
+  const p256dh = String(keys.p256dh || '').trim();
+  const auth = String(keys.auth || '').trim();
+  if (!/^[A-Za-z0-9_-]{20,200}$/.test(p256dh) || !/^[A-Za-z0-9_-]{8,120}$/.test(auth)) throw new Error('Push subscription keys are invalid.');
+  const expirationTime = source.expirationTime == null ? null : Number(source.expirationTime);
+  if (expirationTime !== null && (!Number.isFinite(expirationTime) || expirationTime < 0)) throw new Error('Push subscription expiry is invalid.');
+  return {
+    endpoint, p256dh, auth, expirationTime,
+    userAgent: String(req?.headers?.['user-agent'] || '').slice(0, 250),
+    updatedAt: new Date().toISOString()
+  };
+}
+function pushTargetUrl(data = {}) {
+  if (data.itemId) return `/#/item/${encodeURIComponent(String(data.itemId))}`;
+  if (data.messageId || data.fromId) return data.fromId ? `/#/messages/${encodeURIComponent(String(data.fromId))}` : '/#/messages';
+  if (data.bookingId || data.offerId) return '/#/bookings';
+  if (data.requestId || data.responseId) return '/#/need';
+  return '/#/';
+}
+function pushPayloadFor(notification) {
+  const data = notification && notification.data && typeof notification.data === 'object' ? notification.data : {};
+  const type = String(notification?.type || 'notification').replace(/[^a-z0-9_-]/gi, '').slice(0, 40) || 'notification';
+  const identity = String(data.bookingId || data.itemId || data.requestId || notification?.id || crypto.randomBytes(4).toString('hex')).replace(/[^a-z0-9_-]/gi, '').slice(0, 48);
+  return {
+    title: String(notification?.title || 'CRI Campus Thrift Hub').replace(/[<>]/g, '').slice(0, 120),
+    body: String(notification?.body || '').replace(/[<>]/g, '').slice(0, 500),
+    icon: '/icons/icon-192.png', badge: '/icons/icon-192.png',
+    tag: `cri-${type}-${identity}`.slice(0, 100),
+    data: { url: pushTargetUrl(data), notificationId: notification?.id || null, type }
+  };
+}
+async function sendPushNotifications(profileId, notification) {
+  if (!PUSH_CONFIGURED || !webPush || !notification?.id || !await pushSubscriptionSchemaAvailable()) return;
+  const subscriptions = await dbFind(TABLES.pushSubscriptions, `profileId=eq.${encodeURIComponent(profileId)}&enabled=eq.true&limit=20`);
+  if (!subscriptions.length) return;
+  const payload = JSON.stringify(pushPayloadFor(notification));
+  const urgency = ['payment', 'transaction', 'booking'].includes(String(notification.type)) ? 'high' : 'normal';
+  await Promise.all(subscriptions.map(async subscription => {
+    const browserSubscription = {
+      endpoint: subscription.endpoint,
+      expirationTime: subscription.expirationTime || null,
+      keys: { p256dh: subscription.p256dh, auth: subscription.auth }
+    };
+    try {
+      await webPush.sendNotification(browserSubscription, payload, { TTL: 86400, urgency });
+      await dbUpdate(TABLES.pushSubscriptions, `id=eq.${encodeURIComponent(subscription.id)}`, {
+        lastSuccessAt: new Date().toISOString(), lastErrorAt: null, lastError: null, enabled: true, updatedAt: new Date().toISOString()
+      });
+    } catch (e) {
+      const status = Number(e.statusCode || e.status || 0);
+      const expired = status === 404 || status === 410;
+      await dbUpdate(TABLES.pushSubscriptions, `id=eq.${encodeURIComponent(subscription.id)}`, {
+        enabled: !expired, lastErrorAt: new Date().toISOString(), lastError: (expired ? 'Push subscription expired.' : `Push delivery failed${status ? ` (${status})` : ''}.`).slice(0, 240), updatedAt: new Date().toISOString()
+      }).catch(() => {});
+      if (!expired) console.warn(`Push delivery failed for subscription ${subscription.id}:`, status || e.message);
+    }
+  }));
+}
+
 async function notificationPreferencesFor(profileId, supplied) {
   if (supplied !== undefined) return normalizeNotificationPreferences(supplied);
   const key = String(profileId || '');
@@ -1434,11 +1832,17 @@ async function notify(profileId, type, title, body, data = {}, options = {}) {
         return [existing];
       }
     }
-    return notificationInsert({
+    const inserted = await notificationInsert({
       profileId, type, title: String(title || '').slice(0, 120),
       body: String(body || '').slice(0, 500), data: recordData,
       read: false, createdAt: nowIso
     });
+    if (inserted.length && inserted[0]) {
+      // Push delivery is best-effort and must never delay or reverse the durable
+      // in-app notification, payment, payout or refund transaction that created it.
+      sendPushNotifications(profileId, inserted[0]).catch(e => console.warn('Phone notification skipped:', e.message));
+    }
+    return inserted;
   } catch (e) {
     console.warn('Notification skipped:', e.message);
     return [];
@@ -1604,16 +2008,17 @@ async function cachedProfile(profileId) {
 async function itemOut(it, viewer = null, viewerPricing = null, knownBooking = undefined, lean = false) {
   const sellerPromise = cachedProfile(it.sellerId);
   const pricingPromise = getPricing();
+  const paymentColumnsPromise = supportsPaymentFeeColumns();
   const buyerPolicyPromise = viewer
     ? (viewerPricing ? Promise.resolve(viewerPricing) : getBuyerPricing(viewer.id))
     : pricingPromise.then(pricing => ({ ...pricing, buyerRate: 0, buyerPurchaseCount: null, buyerPurchasesRemaining: pricing.buyerFreePurchases }));
-  const [seller, pricing, buyerPolicy] = await Promise.all([sellerPromise, pricingPromise, buyerPolicyPromise]);
+  const [seller, pricing, paymentColumnsReady, buyerPolicy] = await Promise.all([sellerPromise, pricingPromise, paymentColumnsPromise, buyerPolicyPromise]);
   const listingType = it.listingType || 'sale';
   const isFree = listingType === 'free';
   const sellerRate = sellerRateForItem(it, pricing);
   const buyerRate = isFree ? 0 : buyerPolicy.buyerRate;
   const calculatedBuyerCommission = feeFor(it.price, buyerRate);
-  const calculatedSellerCommission = feeFor(it.price, sellerRate);
+  const calculatedSellerCommission = sellerCommissionFor(it.price, sellerRate);
   const booking = knownBooking !== undefined
     ? knownBooking
     : it.status === 'booked'
@@ -1623,8 +2028,13 @@ async function itemOut(it, viewer = null, viewerPricing = null, knownBooking = u
   // recalculate its display from the buyer's now-current tier or the seller's
   // now-current policy; historical and new fee splits remain auditable.
   const buyerCommission = booking ? Number(booking.buyerCommission ?? booking.commission ?? Math.round(Number(it.price || 0) * 0.05)) : calculatedBuyerCommission;
-  const sellerCommission = booking ? Number(booking.sellerCommission ?? Math.round(Number(it.price || 0) * 0.05)) : calculatedSellerCommission;
+  const sellerCommission = booking ? Number(booking.sellerCommission ?? sellerCommissionFor(it.price, sellerRate)) : calculatedSellerCommission;
   const totalBuyerPays = booking ? Number(booking.total ?? (Number(it.price || 0) + buyerCommission)) : Number(it.price || 0) + buyerCommission;
+  const payment = booking
+    ? (booking.paymentAmount == null
+      ? { paymentAmount: totalBuyerPays, paymentFee: 0, paymentFeeModel: 'legacy_merchant_absorbed', paymentFeeRate: null }
+      : { paymentAmount: Number(booking.paymentAmount), paymentFee: Number(booking.paymentFee || 0), paymentFeeModel: booking.paymentFeeModel || 'buyer_pass_through', paymentFeeRate: booking.paymentFeeRate == null ? PAYSTACK_COLLECTION_RATE : Number(booking.paymentFeeRate) })
+    : (paymentColumnsReady ? paymentBreakdown(totalBuyerPays) : { paymentAmount: totalBuyerPays, paymentFee: 0, paymentFeeModel: 'legacy_merchant_absorbed', paymentFeeRate: null });
   const sellerReceives = Number(it.price || 0) - sellerCommission;
   const buyerCommissionRate = booking && Number(it.price || 0) ? Number((buyerCommission * 100 / Number(it.price)).toFixed(2)) : buyerRate;
   const sellerCommissionRate = booking && Number(it.price || 0) ? Number((sellerCommission * 100 / Number(it.price)).toFixed(2)) : sellerRate;
@@ -1646,6 +2056,10 @@ async function itemOut(it, viewer = null, viewerPricing = null, knownBooking = u
     commission: buyerCommission,
     totalBuyerPays,
     total: totalBuyerPays,
+    paymentAmount: payment.paymentAmount,
+    paymentFee: payment.paymentFee,
+    paymentFeeModel: payment.paymentFeeModel,
+    paymentFeeRate: payment.paymentFeeRate,
     sellerReceives,
     buyerPolicyKnown: !!viewer,
     buyerPurchasesMade: buyerPolicy.buyerPurchaseCount,
@@ -1668,10 +2082,17 @@ async function bookingOut(b) {
   // write both fields explicitly, so no old transaction is silently repriced.
   const commission = Number(b.commission ?? b.buyerCommission ?? Math.round(Number(b.price || 0) * 0.05));
   const total = Number(b.total ?? (Number(b.price || 0) + commission));
-  const sellerCommission = Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05));
+  const sellerCommission = Number(b.sellerCommission ?? sellerCommissionFor(b.price, Number(b.commissionRate ?? DEFAULT_PRICING.sellerRate)));
+  const payment = b.paymentAmount == null
+    ? { paymentAmount: total, paymentFee: 0, paymentFeeModel: 'legacy_merchant_absorbed', paymentFeeRate: null }
+    : { paymentAmount: Number(b.paymentAmount), paymentFee: Number(b.paymentFee || 0), paymentFeeModel: b.paymentFeeModel || 'buyer_pass_through', paymentFeeRate: b.paymentFeeRate == null ? PAYSTACK_COLLECTION_RATE : Number(b.paymentFeeRate) };
   const expiresAtMs = b.expiresAt ? new Date(b.expiresAt).getTime() : 0;
   return {
     ...b,
+    paymentAmount: payment.paymentAmount,
+    paymentFee: payment.paymentFee,
+    paymentFeeModel: payment.paymentFeeModel,
+    paymentFeeRate: payment.paymentFeeRate,
     commission,
     buyerCommission: Number(b.buyerCommission ?? commission),
     buyerPurchaseNumber: b.buyerPurchaseNumber == null ? null : Number(b.buyerPurchaseNumber),
@@ -1936,6 +2357,8 @@ async function handleApi(req, res, pathname, query) {
       buyerPurchasesRemaining: buyer ? buyer.buyerPurchasesRemaining : pricing.buyerFreePurchases,
       sellerCommissionRate: pricing.sellerRate, categories: CATEGORIES,
       conditions: CONDITIONS, paystackEnabled: !!PAYSTACK_SECRET_KEY,
+      paymentFees: { buyerPaysProcessorFee: PAYSTACK_PASS_FEES_TO_BUYER, collectionRate: PAYSTACK_COLLECTION_RATE, collectionFlat: PAYSTACK_COLLECTION_FLAT, collectionFlatWaiverBelow: PAYSTACK_COLLECTION_FLAT_WAIVER_BELOW, collectionCap: PAYSTACK_COLLECTION_CAP },
+      sellerMinimumCommission: SELLER_MINIMUM_COMMISSION_NGN,
       support: SUPPORT_CONTACT,
       listingTypes: ['sale', 'deal', 'clearance', 'free']
     });
@@ -1976,6 +2399,55 @@ async function handleApi(req, res, pathname, query) {
     const filter = b.id ? `id=eq.${encodeURIComponent(b.id)}&profileId=eq.${encodeURIComponent(me.id)}` : `profileId=eq.${encodeURIComponent(me.id)}&read=eq.false`;
     await notificationUpdate(filter, { read: true });
     return ok(res, { ok: true });
+  }
+
+  /* ---- phone lock-screen Web Push notifications ---- */
+  if (pathname === '/api/push/config' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    let migrationApplied = false;
+    try { migrationApplied = await pushSubscriptionSchemaAvailable(); } catch (e) {}
+    return ok(res, { enabled: PUSH_CONFIGURED, migrationApplied, publicKey: PUSH_CONFIGURED ? PUSH_VAPID_PUBLIC_KEY : null });
+  }
+  if (pathname === '/api/push/status' && method === 'GET') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    let migrationApplied = false;
+    let rows = [];
+    try {
+      migrationApplied = await pushSubscriptionSchemaAvailable();
+      if (migrationApplied) rows = await dbFind(TABLES.pushSubscriptions, `profileId=eq.${encodeURIComponent(me.id)}&enabled=eq.true`, 'id,endpoint,enabled');
+    } catch (e) {}
+    return ok(res, { enabled: PUSH_CONFIGURED, migrationApplied, subscribed: rows.length > 0, subscriptionCount: rows.length });
+  }
+  if (pathname === '/api/push/subscribe' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    if (!PUSH_CONFIGURED) return fail(res, 503, 'Phone notifications are not configured yet. An administrator must add the Web Push keys first.');
+    if (!await pushSubscriptionSchemaAvailable()) return fail(res, 503, 'Phone notifications need the latest CRI database migration.');
+    let subscription;
+    try { subscription = normalizePushSubscription(await readBody(req), req); }
+    catch (e) { return fail(res, 400, e.message); }
+    const fields = { ...subscription, profileId: me.id, enabled: true, lastError: null, lastErrorAt: null, updatedAt: new Date().toISOString() };
+    const existing = await dbFindOne(TABLES.pushSubscriptions, `endpoint=eq.${encodeURIComponent(subscription.endpoint)}`);
+    if (existing) await dbUpdate(TABLES.pushSubscriptions, `id=eq.${encodeURIComponent(existing.id)}`, fields);
+    else await dbInsert(TABLES.pushSubscriptions, { ...fields, createdAt: new Date().toISOString() });
+    return ok(res, { ok: true, subscribed: true });
+  }
+  if (pathname === '/api/push/unsubscribe' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    const b = await readBody(req);
+    const endpoint = String(b.endpoint || '').trim();
+    let parsed;
+    try { parsed = new URL(endpoint); } catch (e) { return fail(res, 400, 'Push subscription endpoint is invalid.'); }
+    if (parsed.protocol !== 'https:' || endpoint.length > 2048) return fail(res, 400, 'Push subscription endpoint is invalid.');
+    if (await pushSubscriptionSchemaAvailable()) await dbDelete(TABLES.pushSubscriptions, `profileId=eq.${encodeURIComponent(me.id)}&endpoint=eq.${encodeURIComponent(endpoint)}`);
+    return ok(res, { ok: true, subscribed: false });
+  }
+  if (pathname === '/api/push/test' && method === 'POST') {
+    if (!me) return fail(res, 401, 'Please sign in.');
+    if (!PUSH_CONFIGURED || !await pushSubscriptionSchemaAvailable()) return fail(res, 503, 'Phone notifications are not ready for testing.');
+    const subscriptions = await dbFind(TABLES.pushSubscriptions, `profileId=eq.${encodeURIComponent(me.id)}&enabled=eq.true&limit=20`, 'id');
+    if (!subscriptions.length) return fail(res, 400, 'Enable phone notifications on this device first.');
+    const rows = await notify(me.id, 'phone_test', 'CRI phone notification test', 'If you can see this on your lock screen, phone notifications are working.', { dedupeKey: `phone-push-test:${me.id}`, cooldownMs: 5 * 60 * 1000 });
+    return ok(res, { ok: true, sent: !!rows.length });
   }
 
   /* ---- items ---- */
@@ -2548,12 +3020,16 @@ async function handleApi(req, res, pathname, query) {
     const pricing = await getPricing();
     const buyerPolicy = await getBuyerPricing(offer.buyerId);
     const buyerCommission = feeFor(offer.amount, buyerPolicy.buyerRate);
-    const sellerCommission = feeFor(offer.amount, sellerRateForItem(item, pricing));
+    const sellerCommission = sellerCommissionFor(offer.amount, sellerRateForItem(item, pricing));
     const nowIso = new Date().toISOString();
+    const feeColumnsReady = await supportsPaymentFeeColumns();
+    const orderTotal = offer.amount + buyerCommission;
+    const payment = feeColumnsReady ? paymentBreakdown(orderTotal) : { paymentAmount: orderTotal, paymentFee: 0, paymentFeeModel: 'legacy_merchant_absorbed', paymentFeeRate: null };
     const locked = await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.available`, { status: 'booked', price: offer.amount, updatedAt: nowIso });
     if (!locked.length) return fail(res, 409, 'The listing was just booked by someone else.');
     let bookingRows;
-    const offerBooking = { itemId: item.id, buyerId: offer.buyerId, sellerId: item.sellerId, offerId: offer.id, price: offer.amount, commission: buyerCommission, buyerCommission, sellerCommission, total: offer.amount + buyerCommission, status: 'active', createdAt: nowIso, expiresAt: new Date(Date.now() + BOOKING_MS).toISOString(), paidAt: null, updatedAt: nowIso };
+    const offerBooking = { itemId: item.id, buyerId: offer.buyerId, sellerId: item.sellerId, offerId: offer.id, price: offer.amount, commission: buyerCommission, buyerCommission, sellerCommission, total: orderTotal, status: 'active', createdAt: nowIso, expiresAt: new Date(Date.now() + BOOKING_MS).toISOString(), paidAt: null, updatedAt: nowIso };
+    if (feeColumnsReady) Object.assign(offerBooking, { paymentAmount: payment.paymentAmount, paymentFee: payment.paymentFee, paymentFeeModel: payment.paymentFeeModel, paymentFeeRate: payment.paymentFeeRate });
     if (await payoutSchemaAvailable()) Object.assign(offerBooking, { paymentStatus: 'unpaid', escrowStatus: 'not_funded', payoutStatus: null });
     if (await supportsBookingPurchaseNumber()) offerBooking.buyerPurchaseNumber = buyerPolicy.buyerPurchaseCount + 1;
     try {
@@ -2600,13 +3076,13 @@ async function handleApi(req, res, pathname, query) {
     const body = await readBody(req);
     const booking = await dbFindOne(TABLES.bookings, `id=eq.${body.bookingId}`);
     if (!booking || booking.buyerId !== me.id) return fail(res, 404, 'Booking not found.');
-    if (booking.status !== 'active') return fail(res, 400, 'This booking is no longer awaiting payment.');
-    const reference = `cri_${booking.id}_${crypto.randomBytes(5).toString('hex')}`;
+    if (booking.status !== 'active' || booking.paymentStatus === 'paid' || booking.paymentStatus === 'refunded') return fail(res, 400, 'This booking is no longer awaiting payment.');
+    const reference = await reservePaymentReference(booking);
     const host = String(req.headers.host || '').replace(/[^a-zA-Z0-9.:-]/g, '');
     try {
       const result = await paystackRequest('POST', '/transaction/initialize', {
         email: me.email,
-        amount: Number(booking.total) * 100,
+        amount: expectedPaymentAmount(booking) * 100,
         currency: 'NGN',
         reference,
         callback_url: `${isHttps(req) ? 'https' : 'http'}://${host}/?paystack_reference=${encodeURIComponent(reference)}`,
@@ -2628,8 +3104,15 @@ async function handleApi(req, res, pathname, query) {
       const bookingId = tx.metadata && tx.metadata.booking_id;
       const booking = bookingId ? await dbFindOne(TABLES.bookings, `id=eq.${bookingId}`) : null;
       if (!booking || booking.buyerId !== me.id) return fail(res, 403, 'Payment booking could not be verified.');
-      if (tx.status !== 'success' || Number(tx.amount) !== Number(booking.total) * 100 || tx.currency !== 'NGN') {
+      if (tx.status !== 'success' || Number(tx.amount) !== expectedPaymentAmount(booking) * 100 || tx.currency !== 'NGN') {
         return fail(res, 400, 'Paystack did not confirm the expected amount.');
+      }
+      if (providerFeeMismatch(booking, tx)) {
+        const mismatchEventId = `verify:${reference}`.slice(0, 180);
+        await paymentEventOnce({ bookingId: booking.id, providerEventId: mismatchEventId, eventType: 'charge.verified', reference: tx.reference || reference, providerTransactionId: tx.id == null ? null : String(tx.id), status: 'fee_mismatch', amount: Number(tx.amount), currency: tx.currency || 'NGN', payload: safePaymentPayload(tx) });
+        await paymentEventProcessed(mismatchEventId, 'fee_mismatch');
+        await notifyAdmins('payment', 'Paystack fee mismatch requires review', `Paystack reported a collection fee different from the stored checkout fee for booking ${booking.id}. Payment was not released into the normal escrow flow.`, { bookingId: booking.id, dedupeKey: `payment-fee-mismatch:${booking.id}:${tx.id || reference}` });
+        return fail(res, 409, 'Paystack reported a different processing fee than the checkout estimate. CRI support must review this payment before delivery.');
       }
       const updatedBooking = await markBookingPaidFromPaystack(booking, tx, tx.reference || reference, req, null, 'charge.verified');
       return ok(res, { ok: true, booking: await bookingOut(updatedBooking) });
@@ -2668,8 +3151,10 @@ async function handleApi(req, res, pathname, query) {
     const pricing = await getPricing();
     const buyerPolicy = await getBuyerPricing(me.id);
     const buyerCommission = item.listingType === 'free' ? 0 : feeFor(item.price, buyerPolicy.buyerRate);
-    const sellerCommission = item.listingType === 'free' ? 0 : feeFor(item.price, sellerRateForItem(item, pricing));
+    const sellerCommission = item.listingType === 'free' ? 0 : sellerCommissionFor(item.price, sellerRateForItem(item, pricing));
     const total = Number(item.price || 0) + buyerCommission;
+    const feeColumnsReady = await supportsPaymentFeeColumns();
+    const payment = feeColumnsReady ? paymentBreakdown(total) : { paymentAmount: total, paymentFee: 0, paymentFeeModel: 'legacy_merchant_absorbed', paymentFeeRate: null };
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + BOOKING_MS).toISOString();
     const booking = {
@@ -2677,6 +3162,7 @@ async function handleApi(req, res, pathname, query) {
       price: item.price, commission: buyerCommission, buyerCommission, sellerCommission, total,
       status: 'active', createdAt: nowIso, expiresAt, paidAt: null, updatedAt: nowIso
     };
+    if (feeColumnsReady) Object.assign(booking, { paymentAmount: payment.paymentAmount, paymentFee: payment.paymentFee, paymentFeeModel: payment.paymentFeeModel, paymentFeeRate: payment.paymentFeeRate });
     if (await payoutSchemaAvailable()) Object.assign(booking, { paymentStatus: 'unpaid', escrowStatus: 'not_funded', payoutStatus: null });
     if (await supportsBookingPurchaseNumber()) booking.buyerPurchaseNumber = buyerPolicy.buyerPurchaseCount + 1;
     const locked = await dbUpdate(TABLES.items, `id=eq.${item.id}&status=eq.available`, { status: 'booked', updatedAt: nowIso });
@@ -2856,6 +3342,15 @@ async function handleApi(req, res, pathname, query) {
     return ok(res, { case: await dbFindOne(TABLES.fraudCases, `id=eq.${kase.id}`) });
   }
 
+  /* ---- admin: provider refund verification and authorization ---- */
+  if ((m = /^\/api\/admin\/refunds\/([\w-]+)\/verify$/.exec(pathname)) && method === 'POST') {
+    if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
+    const booking = await dbFindOne(TABLES.bookings, `id=eq.${m[1]}`);
+    if (!booking) return fail(res, 404, 'Booking not found.');
+    try { return ok(res, { booking: await verifyProviderRefund(booking, me.id) }); }
+    catch (e) { return fail(res, 502, safeProviderError(e)); }
+  }
+
   /* ---- admin: 24-hour refund authorization ---- */
   if ((m = /^\/api\/admin\/refunds\/([\w-]+)$/.exec(pathname)) && method === 'PATCH') {
     if (!me || me.role !== 'admin') return fail(res, 403, 'Admins only.');
@@ -2864,9 +3359,9 @@ async function handleApi(req, res, pathname, query) {
     const body = await readBody(req);
     if (body.action === 'authorize_refund') {
       if (!['overdue', 'refund_requested'].includes(booking.status)) return fail(res, 400, 'This booking is not awaiting an authorized refund.');
-      await refundEscrow(booking.id, 'administrator authorized non-delivery refund', me.id);
+      const refundedBooking = await refundEscrow(booking.id, 'administrator authorized non-delivery refund', me.id);
       await dbUpdate(TABLES.items, `id=eq.${booking.itemId}`, { status: 'available', updatedAt: new Date().toISOString() });
-      await logVicx(booking.buyerId, (await dbFindOne(TABLES.profiles, `id=eq.${booking.buyerId}`))?.email || 'unknown', 'escrow_refunded', req, `Admin refund ${booking.id}`);
+      await logVicx(booking.buyerId, (await dbFindOne(TABLES.profiles, `id=eq.${booking.buyerId}`))?.email || 'unknown', refundedBooking?.paymentStatus === 'refunded' ? 'escrow_refunded' : 'refund_requested', req, `Admin refund ${booking.id}`);
     } else if (body.action === 'deny_refund') {
       if (!['overdue', 'refund_requested'].includes(booking.status)) return fail(res, 400, 'This booking is not awaiting a refund decision.');
       await dbUpdate(TABLES.bookings, `id=eq.${booking.id}`, { status: 'refund_denied', refundDeniedBy: me.id, refundDeniedAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
@@ -3105,7 +3600,7 @@ async function handleApi(req, res, pathname, query) {
     ]);
     const escrowHeldBookings = await Promise.all(heldRows.map(async b => {
       const item = await dbFindOne(TABLES.items, `id=eq.${b.itemId}`);
-      const sellerCommission = Number(b.sellerCommission ?? Math.round(Number(b.price || 0) * 0.05));
+      const sellerCommission = Number(b.sellerCommission ?? sellerCommissionFor(b.price, Number(b.commissionRate ?? DEFAULT_PRICING.sellerRate)));
       return {
         id: b.id,
         title: item ? item.title : 'Removed item',

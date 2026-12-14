@@ -8,17 +8,17 @@ pill badges, blurred sticky header, dark emerald hero).
 ## Run it
 
 ```bash
+npm install
 node server.js
 ```
 
-Then open **http://localhost:3000** (set `PORT=...` to change the port).
-No installations needed — the server is pure Node.js with zero dependencies.
+Then open **http://localhost:3000** (set `PORT=...` to change the port). The server uses the small `web-push` dependency for encrypted phone notifications; Supabase and Paystack are accessed server-side over HTTPS.
 
 ## Production data and configuration
 
 This production build uses the existing Supabase database, real profiles/listings/bookings, Supabase Storage, server-side sessions, Paystack and VICX. There are no demo credentials in this repository. Configure the administrator through Render environment variables (`ADMIN_EMAIL` and `ADMIN_PASSWORD`) and never commit `.env` or third-party secrets.
 
-Before deploying the nationwide redesign, run `SUPABASE_MIGRATION_V2.sql` in the existing Supabase SQL Editor. If enabling normalized provider payouts, also review and run `SUPABASE_PAYOUTS_MIGRATION.sql`; it is additive and does not fabricate or rewrite financial history. Do not run `seed-items.js` against the production project: the marketplace must not fabricate users, reviews, transactions, statistics or listings.
+Before deploying the nationwide redesign, run `SUPABASE_MIGRATION_V2.sql` in the existing Supabase SQL Editor. If enabling normalized provider payouts, buyer-paid Paystack fees, provider refunds or phone lock-screen notifications, also review and run `SUPABASE_PAYOUTS_MIGRATION.sql`, `SUPABASE_PAYMENTS_FEE_MIGRATION.sql`, `SUPABASE_REFUNDS_MIGRATION.sql` and `SUPABASE_PUSH_NOTIFICATIONS_MIGRATION.sql`; all are additive and do not fabricate or rewrite financial history. The fee migration lets new bookings show the buyer-paid Paystack local collection fee separately while preserving historical totals. The manual gross-up must not be combined with Paystack Dashboard's automatic pass-fees setting. Do not run `seed-items.js` against the production project: the marketplace must not fabricate users, reviews, transactions, statistics or listings.
 
 ## Support and complaints
 
@@ -27,15 +27,16 @@ Before deploying the nationwide redesign, run `SUPABASE_MIGRATION_V2.sql` in the
 
 ## How the commission works
 
-- Each buyer's **first three qualifying purchases carry 0% buyer commission**.
-- From purchase four onward, buyer commission is **1%**.
-- Sellers pay an exact, fixed **2.5% commission** on marketplace sales.
-- The server calculates the buyer count from durable booking records and snapshots both fee amounts on every new booking; historical booking splits are never silently repriced.
+- Each buyer's **first three qualifying purchases carry a 0% CRI buyer service fee**.
+- From purchase four onward, the displayed CRI buyer service fee is **1%**.
+- Sellers pay a transparent **2.5% commission** on marketplace sales; the stored booking split is the source of truth for each historical transaction.
+- New bookings after `SUPABASE_PAYMENTS_FEE_MIGRATION.sql` display Paystack's local collection fee separately and pass it through transparently to the buyer; the server stores both the CRI order total and the gross provider amount. Channel-specific or account-specific provider pricing must be confirmed before live launch. Historical booking splits are never silently repriced.
+- Paystack's current local-fee defaults are configurable in Render and must be confirmed against the provider's current pricing before changing production.
 - Registration, browsing, listing and Free Corner are free. Free Corner has no commission.
 
 ## Escrow payments (buyer-confirmed release)
 
-Buyer payments are protected by escrow, exactly as required for a trusted campus market:
+Buyer payments move through CRI's buyer-confirmed, escrow-style transaction workflow; Paystack handles collection and provider transfers:
 
 1. **Buyer pays** → the money is **held in escrow**. The seller *sees* the payment but
    **cannot withdraw it**.
@@ -48,6 +49,7 @@ Buyer payments are protected by escrow, exactly as required for a trusted campus
 7. Escrow does **not** auto-release to the seller. The seller's funds remain held until the
    buyer confirms receipt and the provider payout is verified; if delivery fails, only an administrator can authorize the
    non-delivery refund. This preserves the required buyer-confirmed release control.
+8. For Paystack-paid bookings, an authorized refund uses a deterministic provider refund reference and remains pending/reviewable until Paystack reports `refund.processed`; CRI does not substitute an internal wallet credit.
 
 ## Fraudster location & law-enforcement recovery
 
@@ -56,7 +58,7 @@ Buyer payments are protected by escrow, exactly as required for a trusted campus
   is available, its broad city/region/country/ISP data is shown to administrators; no
   precise residential address is inferred or exposed.
 - 📍 **Precise GPS (optional)** — members can share their device location (browser
-  prompt); stored with accuracy and timestamp, disclosed in T&C v2.0.
+  prompt); stored with accuracy and timestamp, disclosed in Terms & Conditions v3.0.
 - 🖨 **Law-enforcement report** — every fraud case has a printable evidence file
   (`#/case/:id`, admin) with parties, contacts, devices, fingerprints, IPs with
   locations and coordinates, communication record, amounts and statement — ready to
@@ -80,7 +82,7 @@ When a client (buyer) shows interest in an item:
 
 **VICX (Verified Identity & Connection eXchange)** protects the market against fraud
 and misconduct. Under the Terms & Conditions every member must agree to at sign-up
-(v2.0, agree-or-decline), VICX records for every account:
+(v3.0, agree-or-decline), VICX records for every account:
 
 - 📞 the phone number on file
 - 🌐 the **IP address** used at sign-up and every sign-in (via `X-Forwarded-For`)
@@ -128,6 +130,18 @@ turn off or settle when `prefers-reduced-motion` is enabled.
 - Campus ambassador applications and referral/transaction tracking.
 - Completed-transaction reviews only; broad meetup locations only; precise residential addresses are not exposed.
 
+## Phone lock-screen notifications
+
+CRI uses standard Web Push, so an opted-in member can receive eligible messages on the phone notification centre and lock screen even when the CRI page is closed. These are OS/browser notifications, not WhatsApp or Facebook messages.
+
+1. Apply `SUPABASE_PUSH_NOTIFICATIONS_MIGRATION.sql`.
+2. Install the `web-push` dependency and set `PUSH_VAPID_PUBLIC_KEY`, `PUSH_VAPID_PRIVATE_KEY` and `PUSH_VAPID_SUBJECT` in Render. Generate the pair once with `npx web-push generate-vapid-keys`; keep the private key secret and stable.
+3. Over HTTPS, sign in on the phone, open Account → Notification preferences → **Enable phone notifications**, and allow notifications in the browser/phone prompt. Use **Send a test alert** before relying on it.
+4. Android Chrome supports this in the browser or installed PWA. On iPhone/iPad, add the site to the Home Screen and open the installed PWA before enabling notifications; iOS support depends on the installed PWA and OS version.
+5. Category choices still apply. A separate subscription is stored for each phone/browser, and an expired subscription is disabled rather than retried forever. The in-app notification centre remains the durable record.
+
+If notifications are blocked in the phone's system settings, CRI cannot override that choice. A notification test should use a controlled non-financial event; never use a live payment or transfer as a test.
+
 ## Features
 
 - 🔐 Sign up / sign in (scrypt-hashed passwords, HttpOnly session cookies)
@@ -150,6 +164,10 @@ turn off or settle when `prefers-reduced-motion` is enabled.
 cri-campus-thrift-hub/
 ├── server.js                    # Node HTTP server and server-side Supabase API layer
 ├── SUPABASE_MIGRATION_V2.sql    # additive nationwide schema migration
+├── SUPABASE_PAYOUTS_MIGRATION.sql # normalized payout/audit schema
+├── SUPABASE_PAYMENTS_FEE_MIGRATION.sql # buyer-paid collection fee fields
+├── SUPABASE_REFUNDS_MIGRATION.sql # provider refund audit fields
+├── SUPABASE_PUSH_NOTIFICATIONS_MIGRATION.sql # per-device phone push subscriptions
 ├── GO-LIVE-GUIDE.md             # migration, Render and acceptance checklist
 └── public/
     ├── index.html               # app shell and PWA metadata

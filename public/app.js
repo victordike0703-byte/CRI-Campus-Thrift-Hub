@@ -110,7 +110,7 @@ function toast(msg, isError) {
 /* ---------------- state ---------------- */
 let me = null;
 let isAdmin = false;
-let settings = { commissionRate: 2.5, buyerCommissionRate: 0, buyerRateAfterFree: 1, buyerFreePurchases: 3, buyerPurchasesMade: null, buyerPurchasesRemaining: 3, sellerCommissionRate: 2.5, categories: [], conditions: [], paystackEnabled: false, listingTypes: ['sale', 'free'] };
+let settings = { commissionRate: 2.5, buyerCommissionRate: 0, buyerRateAfterFree: 1, buyerFreePurchases: 3, buyerPurchasesMade: null, buyerPurchasesRemaining: 3, sellerCommissionRate: 2.5, categories: [], conditions: [], paystackEnabled: false, paymentFees: { buyerPaysProcessorFee: true, collectionRate: 1.5, collectionFlat: 100, collectionFlatWaiverBelow: 2500, collectionCap: 2000 }, listingTypes: ['sale', 'free'] };
 let directory = { country: 'Nigeria', states: [], institutions: [] };
 let deferredInstallPrompt = null;
 let marketFilters = { search: '', category: 'All', condition: 'All', listingType: 'All', state: 'All', institution: 'All', campus: 'All', sort: 'newest' };
@@ -134,6 +134,64 @@ function quietNotificationHours(prefs) {
   const now = new Date(); const current = now.getHours() * 60 + now.getMinutes();
   const start = toMinutes(prefs.quietStart); const end = toMinutes(prefs.quietEnd);
   return start < end ? current >= start && current < end : current >= start || current < end;
+}
+
+let phonePushConfigCache = null;
+function phonePushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+function pushKeyBytes(value) {
+  const base64 = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - base64.length % 4) % 4);
+  const raw = atob(padded);
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+async function phonePushConfig() {
+  if (phonePushConfigCache) return phonePushConfigCache;
+  phonePushConfigCache = await api('/api/push/config');
+  return phonePushConfigCache;
+}
+async function localPhonePushSubscription() {
+  if (!phonePushSupported()) return null;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    return await registration.pushManager.getSubscription();
+  } catch (e) { return null; }
+}
+function pushSubscriptionBody(subscription) {
+  const json = subscription && typeof subscription.toJSON === 'function' ? subscription.toJSON() : subscription;
+  return {
+    endpoint: json && json.endpoint,
+    expirationTime: json && json.expirationTime != null ? json.expirationTime : null,
+    keys: { p256dh: json && json.keys && json.keys.p256dh, auth: json && json.keys && json.keys.auth }
+  };
+}
+async function enablePhonePush() {
+  if (!phonePushSupported()) throw new Error('Phone notifications are not supported by this browser. On iPhone, install CRI to the Home Screen first and open the installed app.');
+  const config = await phonePushConfig();
+  if (!config.enabled || !config.publicKey) throw new Error('Phone notifications are not configured yet. Please try again after the CRI administrator finishes the notification setup.');
+  if (Notification.permission !== 'granted') {
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') throw new Error('Phone notification permission was not granted. Allow notifications for CRI in your browser or phone settings.');
+  }
+  const registration = await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pushKeyBytes(config.publicKey) });
+  await api('/api/push/subscribe', { method: 'POST', body: pushSubscriptionBody(subscription) });
+  return subscription;
+}
+async function disablePhonePush() {
+  const subscription = await localPhonePushSubscription();
+  if (!subscription) return;
+  const body = pushSubscriptionBody(subscription);
+  await api('/api/push/unsubscribe', { method: 'POST', body }).catch(() => {});
+  await subscription.unsubscribe().catch(() => {});
+}
+function phonePushStateLabel(enabled, state, supported) {
+  if (!supported) return 'Not supported on this browser';
+  if (!state.enabled) return 'Phone alerts not configured';
+  if (!state.migrationApplied) return 'Database setup required';
+  return state.subscribed ? 'Reconnect this phone' : 'Enable phone notifications';
 }
 
 function sellerRate() {
@@ -563,20 +621,19 @@ function openAuth(mode) {
         </div>
         ${isSignup ? `
         <div class="terms-box" tabindex="0" aria-label="Terms and conditions summary">
-          <h4>Terms &amp; Conditions — CRI Campus Thrift Hub (v2.0)</h4>
-          <b>1. Accounts.</b> One account per person, with your real name and details you may prove are yours.<br>
-          <b>2. Trading.</b> Only legal, fairly-used items you own, described honestly. No fakes, no scams.<br>
-          <b>3. Commission fees.</b> The first <b>three qualifying purchases</b> have <b>0% buyer commission</b>; from the fourth purchase onward the buyer commission is <b>1%</b>. Sellers are charged a fixed <b>2.5%</b> commission on paid marketplace sales and it is deducted from the seller payout. Example at 2.5%: a ₦10,000 item costs a first-three buyer ₦10,000 and the seller receives ₦9,750 after escrow release; a later buyer pays ₦10,100 and the seller still receives ₦9,750. The exact stored split is shown before booking.<br>
-          <b>4. Escrow payments.</b> Buyer payments are <b>held in escrow</b> — the seller can see the payment but <b>cannot withdraw it</b> until the buyer confirms receiving the item. Confirmation creates an auditable payout request; the seller is marked complete only after the supported provider confirms the payout, while the legacy wallet compatibility path is shown separately. Bookings hold items for 24 hours pending payment.<br>
-          <b>5. VICX anti-fraud tracking.</b> The <b>VICX</b> system records your <b>phone number, IP address, devices (including a device fingerprint), sign-in and sign-out history (including failed attempts)</b>, key activity, and — if you choose to share it — your <b>GPS location</b>. Used <b>only</b> to investigate fraud or misconduct, visible only to administrators, and shared with <b>law enforcement</b> to recover funds where required.<br>
-          <b>6. Non-delivery fraud.</b> Taking payment without delivering is fraud. Confirmed fraudsters are suspended, the buyer's escrow is refunded, and their <b>devices and IPs are blacklisted</b> — VICX alerts administrators if they ever return.<br>
-          <b>7. Deleting your account does not erase VICX records.</b><br>
-          <b>8. Safety.</b> Meet in public campus places and inspect items before confirming receipt.<br>
-          <em>Full terms are available under “Terms” in the footer of every page.</em>
+          <h4>Terms &amp; Conditions — CRI Campus Thrift Hub (v3.0)</h4>
+          <b>1. Accounts.</b> Use accurate details, protect your password and keep one account per person.<br>
+          <b>2. Trading.</b> List only lawful items you own or may sell, and describe them honestly.<br>
+          <b>3. Fees.</b> Sellers currently pay a transparent <b>2.5%</b> marketplace commission. The first three qualifying purchases may have a 0% CRI buyer service fee; any Paystack processing fee is displayed separately before checkout.<br>
+          <b>4. Payment protection.</b> Paystack handles collection. CRI records an escrow-style hold; the seller cannot treat payment as complete until the buyer confirms receipt and the provider confirms the payout.<br>
+          <b>5. Privacy and safety.</b> We use account, transaction and proportionate security signals to operate the service, prevent fraud and resolve disputes. Optional location sharing can be declined. See the full Privacy Policy.<br>
+          <b>6. Enforcement.</b> Fraud, scams, harassment and prohibited goods can lead to account restriction, investigation and lawful evidence preservation.<br>
+          <b>7. Safe handover.</b> Meet in public campus places, inspect items and keep important agreements inside CRI messages.<br>
+          <em>Full terms and the Privacy Policy are available in the footer.</em>
         </div>
         <div class="tnc-check">
           <input type="checkbox" id="aTnc">
-          <label for="aTnc">✅ I have read and agree to these Terms &amp; Conditions — including <b>escrow</b> payment protection and <b>VICX</b> tracking of my phone number, IP address, devices and (if I share it) location, for fraud prevention and fund recovery. If I do not agree, I cannot create an account.</label>
+          <label for="aTnc">✅ I have read and agree to these Terms &amp; Conditions and the Privacy Policy, including the escrow-style payment workflow and proportionate security processing for account protection, fraud prevention and dispute resolution.</label>
         </div>` : ''}
         <button class="button button-primary button-wide" type="submit" id="authSubmit">${isSignup ? 'Create my account' : 'Sign in'}</button>
       </form>
@@ -1014,7 +1071,7 @@ async function viewHome() {
             <div class="form-field"><label for="hsQ">What are you looking for?</label><input id="hsQ" type="text" placeholder="e.g. engineering textbook, fan, sneakers"></div>
             <button class="button button-primary home-search-button" type="submit">Browse the market</button>
           </form>
-          <div class="hero-proof-row"><span class="hero-proof">First 3 purchases · 0% buyer fee</span><span class="hero-proof">${sellerRate()}% seller commission</span>${locationProof}</div>
+          <div class="hero-proof-row"><span class="hero-proof">First 3 purchases · 0% CRI buyer fee</span><span class="hero-proof">${sellerRate()}% seller commission</span><span class="hero-proof">Checkout fees shown clearly</span>${locationProof}</div>
         </div>
         <div class="hero-art" aria-label="Nationwide marketplace highlights">
           <div class="hero-art-map"></div>
@@ -1035,6 +1092,13 @@ async function viewHome() {
           <div class="hero-tag t4"><b>📍 COOU + Anambra</b><small>Priority launch communities</small></div>
         </div>
       </div>
+    </section>
+
+    <section class="trust-strip" aria-label="CRI marketplace trust features">
+      <div class="trust-item"><span class="trust-icon">✓</span><div><b>Clear checkout</b><small>Fees shown before you pay</small></div></div>
+      <div class="trust-item"><span class="trust-icon">🔒</span><div><b>Receipt-confirmed payout</b><small>Seller funds release after confirmation</small></div></div>
+      <div class="trust-item"><span class="trust-icon">📍</span><div><b>Campus-first handovers</b><small>Meet safely in public places</small></div></div>
+      <div class="trust-item"><span class="trust-icon">🛡️</span><div><b>Privacy-aware support</b><small>Security signals restricted to protection</small></div></div>
     </section>
 
     <div class="home-stats">
@@ -1059,13 +1123,13 @@ async function viewHome() {
       <div class="how-grid">
         <div class="how-card"><span class="how-num">1</span><h3>Choose your campus</h3><p>Register with a state, institution, campus and broad preferred meetup area. Precise residential addresses stay private.</p></div>
         <div class="how-card"><span class="how-num">2</span><h3>Ask or list</h3><p>Sell an item, give it away in Free Corner, or post an I Need It request with your budget and safe location.</p></div>
-        <div class="how-card"><span class="how-num">3</span><h3>Pay safely — escrow</h3><p>${buyerPolicyCopy()} Paystack or the existing payment flow protects escrow; sellers receive funds only after receipt is confirmed.</p></div>
+        <div class="how-card"><span class="how-num">3</span><h3>Pay safely — escrow-style hold</h3><p>${buyerPolicyCopy()} Checkout fees are shown before payment; seller payouts release only after receipt confirmation and provider success.</p></div>
       </div>
     </section>
 
     <section class="install-banner" style="margin-top:28px"><div><span class="eyebrow"><i></i>Installable PWA</span><h2>Keep CRI Thrift Hub one tap away</h2><p>Install this website from your browser. Android and iPhone use the same account, listings, messages and wallet — this is not a separate App Store or Play Store app.</p></div><button class="button button-primary" id="homeInstall">Install / instructions</button></section>
 
-    <section class="cta-band"><div><h2>Got something you no longer use?</h2><p>Listing is free. ${buyerPolicyCopy()} Sellers pay a fixed ${sellerRate()}% commission on marketplace sales.</p></div><button class="button button-accent" data-nav="sell" style="position:relative">＋ Sell an item</button></section>
+    <section class="cta-band"><div><h2>Got something you no longer use?</h2><p>Listing is free. ${buyerPolicyCopy()} Sellers pay a fixed ${sellerRate()}% commission; checkout provider fees are shown clearly to buyers.</p></div><button class="button button-accent" data-nav="sell" style="position:relative">＋ Sell an item</button></section>
 
     <section class="home-discovery" style="margin-top:38px">
       <div class="section-heading"><div><span class="eyebrow"><i></i>Explore by category</span><h2>What are you looking for?</h2><p>Browse real listings as they are added by students.</p></div><button class="button button-quiet" data-nav="market">View all</button></div>
@@ -1187,7 +1251,7 @@ async function viewItem(r) {
       <div class="booked-panel">
         <h4>⏳ Your booking — payment window</h4>
         <div class="booked-countdown" data-countdown>…</div>
-        <p>You owe <b>${naira(it.total)}</b> (${naira(it.price)} price + ${naira(it.commission)} commission).${it.paymentNote ? '<br>💳 ' + esc(it.paymentNote) : ''}${it.seller && it.seller.phone ? '<br>📞 ' + esc(it.seller.phone) : ''}</p>
+        <p>You owe <b>${naira(it.paymentAmount || it.total)}</b> (${naira(it.price)} item price + ${naira(it.commission)} CRI buyer fee${Number(it.paymentFee || 0) ? ` + ${naira(it.paymentFee)} Paystack processing fee` : ''}).${it.paymentNote ? '<br>💳 ' + esc(it.paymentNote) : ''}${it.seller && it.seller.phone ? '<br>📞 ' + esc(it.seller.phone) : ''}</p>
         <p>🔒 <b>Your payment is protected by escrow:</b> once you record it, the money is held — the seller can only receive it after you confirm you've received the item.</p>
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
           ${settings.paystackEnabled
@@ -1211,10 +1275,10 @@ async function viewItem(r) {
     statusBlock = `
       <div class="booked-panel">
         <h4>🔒 ${payoutPending ? 'Receipt confirmed — payout in progress' : bkSt === 'delivered' ? 'Item delivered — please confirm' : 'Payment held in escrow'}</h4>
-        <p>You paid <b>${naira(it.total)}</b> on <b>${new Date(bk.paidAt || Date.now()).toLocaleString('en-GB', { date: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</b>. The seller can see the payment but <b>cannot withdraw it</b> — the money stays protected until the payout is provider-confirmed.</p>
+        <p>You paid <b>${naira(it.paymentAmount || it.total)}</b> on <b>${new Date(bk.paidAt || Date.now()).toLocaleString('en-GB', { date: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</b>. The seller can see the payment but <b>cannot withdraw it</b> — the order value stays protected until the payout is provider-confirmed.</p>
         ${payoutPending ? `<p>✅ You confirmed receipt. CRI has created a payout request; current state: <b>${esc(bk.payoutStatus)}</b>. This booking is not marked completed until the provider confirms the bank transfer.</p>` : bkSt === 'delivered' ? '<p>📦 The seller marked this item as delivered. Check it carefully, then confirm to release the payment.</p>' : '<p>Waiting for the seller to deliver the item.</p>'}
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
-          ${payoutPending ? '' : `<button class="button button-primary" data-release="${esc(bk.id)}" data-price="${it.price}" data-fee="${it.commission}" data-seller="${it.sellerReceives}" data-seller-fee="${it.sellerCommission}" data-total="${it.total}">✅ Confirm item received</button>`}
+          ${payoutPending ? '' : `<button class="button button-primary" data-release="${esc(bk.id)}" data-price="${it.price}" data-fee="${it.commission}" data-seller="${it.sellerReceives}" data-seller-fee="${it.sellerCommission}" data-total="${it.paymentAmount || it.total}" data-payment-fee="${it.paymentFee || 0}">✅ Confirm item received</button>`}
           ${payoutPending ? '' : `<button class="button button-danger" data-report="${esc(bk.id)}" data-itemtitle="${esc(it.title)}">⚠ Report a problem</button>`}
         </div>
         <p style="margin-top:9px;font-size:10.5px">Seller gone silent or item never arrived? Open a case — your money stays frozen in escrow while it is investigated.</p>
@@ -1225,7 +1289,7 @@ async function viewItem(r) {
         <h4>${inEscrow ? '🔒 Payment held in escrow' : '🔒 Booked — awaiting payment'}</h4>
         ${inEscrow ? '' : '<div class="booked-countdown" data-countdown>…</div>'}
         <p>Booked by <b>${esc(bk.buyerName || 'a student')}</b>.${inEscrow
-          ? ` Their payment of <b>${naira(it.total)}</b> is <b>held in escrow</b> — after receipt confirmation CRI creates a provider-tracked payout for <b>${naira(it.sellerReceives)}</b> (${naira(it.sellerCommission)} seller commission goes to CRI). Deliver the item, then mark it delivered.`
+          ? ` Their checkout payment of <b>${naira(it.paymentAmount || it.total)}</b> is <b>held in escrow</b> — after receipt confirmation CRI creates a provider-tracked payout for <b>${naira(it.sellerReceives)}</b> (${naira(it.sellerCommission)} seller commission goes to CRI). Deliver the item, then mark it delivered.`
           : ' If they don\'t record payment before the timer ends, the item is released automatically.'}</p>
         <div style="display:flex;gap:9px;flex-wrap:wrap;margin-top:8px">
           ${bkSt === 'paid' ? '<button class="button button-primary" data-bkact="delivered">📦 Mark item as delivered</button>' : ''}
@@ -1289,7 +1353,8 @@ async function viewItem(r) {
             ${free ? '<p style="margin:0">This item is listed at no cost and carries no buyer or seller commission. Express interest and agree a safe public-campus collection point.</p>' : `<dl>
               <dt>Price tag</dt><dd>${naira(it.price)}</dd>
               <dt>Buyer commission (${it.buyerCommissionRate ?? 0}%)</dt><dd>${naira(it.buyerCommission ?? it.commission)}</dd>
-              <div class="grand"><dt>Buyer pays</dt><dd>${naira(it.totalBuyerPays || it.total)}</dd></div>
+              ${Number(it.paymentFee || 0) ? `<dt>Paystack processing fee</dt><dd>${naira(it.paymentFee)}</dd>` : ''}
+              <div class="grand"><dt>Checkout total</dt><dd>${naira(it.paymentAmount || it.totalBuyerPays || it.total)}</dd></div>
               <dt>Seller commission (${it.sellerCommissionRate ?? sellerRate()}%)</dt><dd>−${naira(it.sellerCommission)}</dd>
               <div class="grand"><dt>Seller payout amount</dt><dd>${naira(it.sellerReceives)}</dd></div>
             </dl>`}
@@ -1411,6 +1476,7 @@ function confirmRelease(d, itemTitle) {
         <dl>
           <dt>Seller payout after seller fee</dt><dd>${naira(d.seller || (Number(d.price) - Number(d.fee)))}</dd>
           <dt>Buyer commission (stored booking split)</dt><dd>${naira(d.fee)}</dd>
+          ${Number(d.paymentFee || 0) ? `<dt>Paystack processing fee</dt><dd>${naira(d.paymentFee)}</dd>` : ''}
           <dt>Seller commission (${sellerRate()}%)</dt><dd>${naira(d.sellerFee || 0)}</dd>
           <div class="grand"><dt>Total buyer payment</dt><dd>${naira(d.total)}</dd></div>
         </dl>
@@ -1496,7 +1562,8 @@ function confirmBook(it) {
         <dl>
           <dt>Price tag</dt><dd>${naira(it.price)}</dd>
           <dt>Buyer commission (${it.buyerCommissionRate ?? 0}%)</dt><dd>${naira(it.buyerCommission ?? it.commission)}</dd>
-          <div class="grand"><dt>Total</dt><dd>${naira(it.total)}</dd></div>
+          ${Number(it.paymentFee || 0) ? `<dt>Paystack processing fee</dt><dd>${naira(it.paymentFee)}</dd>` : ''}
+          <div class="grand"><dt>Checkout total</dt><dd>${naira(it.paymentAmount || it.total)}</dd></div>
         </dl>
       </div>
       <div class="notice-card" style="margin-bottom:15px">
@@ -2014,7 +2081,7 @@ async function viewBookings() {
   const mine = d.bookings.filter(b => b.buyerId === me.id);
   const incoming = d.bookings.filter(b => b.sellerId === me.id);
   const caseLabels = { open: '🛡️ Case open', reviewing: '🛡️ Under review', confirmed: '⛔ Fraud confirmed', dismissed: 'Case dismissed', resolved: 'Resolved ✓' };
-  const labels = { active: 'Booked ⏳', paid: '🔒 In escrow', delivered: '📦 Delivered', released: '✓ Paid out', confirmed: '✓ Completed', refunded: '↩ Refunded', expired: 'Expired · released', declined: 'Declined', cancelled: 'Cancelled' };
+  const labels = { active: 'Booked ⏳', paid: '🔒 In escrow', delivered: '📦 Delivered', released: '✓ Paid out', confirmed: '✓ Completed', refunded: '↩ Refunded', refund_requested: '↩ Refund requested', refund_pending: '↩ Refund pending', expired: 'Expired · released', declined: 'Declined', cancelled: 'Cancelled' };
   const card = (b, side) => {
     const kase = caseByBooking[b.id];
     const payoutPending = b.payoutStatus && !['successful'].includes(b.payoutStatus) && !['released', 'confirmed'].includes(b.status);
@@ -2026,7 +2093,7 @@ async function viewBookings() {
         <h3>${esc(b.itemTitle)}</h3>
         <p>${side === 'buyer' ? 'From ' + esc(b.seller ? b.seller.name : 'seller') : 'Booked by ' + esc(b.buyer ? b.buyer.name : 'buyer')} · ${timeAgo(b.createdAt)}</p>
         <div class="order-breakdown">
-          <span>Price ${naira(b.price)}</span><span>Buyer fee ${naira(b.commission)}</span><span>Seller fee ${naira(b.sellerCommission)}</span><span>Total ${naira(b.total)}</span>
+          <span>Price ${naira(b.price)}</span><span>Buyer fee ${naira(b.commission)}</span>${Number(b.paymentFee || 0) ? `<span>Paystack fee ${naira(b.paymentFee)}</span>` : ''}<span>Checkout ${naira(b.paymentAmount || b.total)}</span><span>Seller fee ${naira(b.sellerCommission)}</span>
           ${side === 'buyer' && b.buyerPurchaseNumber ? `<span>Purchase #${b.buyerPurchaseNumber}</span>` : ''}
           ${b.status === 'active' ? `<span>⏳ ${fmtRemaining(b.remaining)} to pay</span>` : ''}
           ${(b.status === 'paid' || b.status === 'delivered') ? `<span>🔒 escrow</span>` : ''}
@@ -2046,7 +2113,7 @@ async function viewBookings() {
           <button class="button button-danger button-small" data-bk="request_refund" data-id="${esc(b.id)}">↩ Request refund from admin</button>
           <p style="font-size:11px;color:var(--muted);margin-top:6px">24 hours have passed since you recorded payment and the item still shows as not delivered. The administrator will review and can refund your escrow.</p>` : ''}
         ${side === 'buyer' && (b.status === 'paid' || b.status === 'delivered') && !payoutPending ? `
-          <button class="button button-primary button-small" data-release2="${esc(b.id)}" data-price="${b.price}" data-fee="${b.commission}" data-seller="${b.sellerReceives || (Number(b.price) - Number(b.sellerCommission || b.commission))}" data-seller-fee="${b.sellerCommission || b.commission}" data-total="${b.total}" data-title="${esc(b.itemTitle)}">✅ Confirm received</button>
+          <button class="button button-primary button-small" data-release2="${esc(b.id)}" data-price="${b.price}" data-fee="${b.commission}" data-seller="${b.sellerReceives || (Number(b.price) - Number(b.sellerCommission || b.commission))}" data-seller-fee="${b.sellerCommission || b.commission}" data-total="${b.paymentAmount || b.total}" data-payment-fee="${b.paymentFee || 0}" data-title="${esc(b.itemTitle)}">✅ Confirm received</button>
           ${!kase ? `<button class="button button-danger button-small" data-report="${esc(b.id)}" data-itemtitle="${esc(b.itemTitle)}">⚠ Report</button>` : ''}` : payoutPending ? `<span class="status-badge status-active"><i></i>${esc(payoutCopy || 'Payout processing')}</span>` : ''}
         ${side === 'seller' && b.status === 'paid' ? `
           <div style="margin-top:8px">${b.deliveryDetails ? deliveryDetailsHtml(b) : deliveryFormHtml(b)}</div>
@@ -2106,7 +2173,7 @@ async function viewBookings() {
       window.location.href = p.authorizationUrl;
     } catch (e) { b.disabled = false; b.textContent = '💳 Pay securely'; toast(e.message, true); }
   });
-  $$('[data-release2]').forEach(b => b.onclick = () => confirmRelease({ release: b.dataset.release2, price: b.dataset.price, fee: b.dataset.fee, seller: b.dataset.seller, sellerFee: b.dataset.sellerFee, total: b.dataset.total }, b.dataset.title));
+  $$('[data-release2]').forEach(b => b.onclick = () => confirmRelease({ release: b.dataset.release2, price: b.dataset.price, fee: b.dataset.fee, seller: b.dataset.seller, sellerFee: b.dataset.sellerFee, total: b.dataset.total, paymentFee: b.dataset.paymentFee }, b.dataset.title));
   $$('[data-review-booking]').forEach(b => b.onclick = () => reviewBooking(b.dataset.reviewBooking, b.dataset.reviewTitle));
   $$('[data-report]').forEach(b => b.onclick = () => confirmReport(b.dataset.report, b.dataset.itemtitle));
   $$('[data-msgto]').forEach(b => b.onclick = () => nav('messages', b.dataset.msgto, 'item=' + b.dataset.msgitem));
@@ -2377,8 +2444,21 @@ async function viewAccount() {
   const sold = items.filter(i => i.status === 'sold').length;
   const orders = await api('/api/bookings').catch(() => ({ bookings: [] }));
   const bought = orders.bookings.filter(b => b.buyerId === me.id && b.status === 'confirmed').length;
+  const pushState = await api('/api/push/status').catch(() => ({ enabled: false, migrationApplied: false, subscribed: false }));
+  const localPushSubscription = await localPhonePushSubscription();
+  const phonePushEnabled = !!(pushState.subscribed && localPushSubscription);
   const np = clientNotificationPreferences();
   const browserPermission = typeof Notification === 'undefined' ? 'not supported' : Notification.permission;
+  const phonePushSupport = phonePushSupported();
+  const phonePushMessage = !phonePushSupport
+    ? 'This browser does not support Web Push. On iPhone, add CRI to the Home Screen and open the installed app first.'
+    : !pushState.enabled
+      ? 'The CRI server has not finished configuring phone notifications yet.'
+      : !pushState.migrationApplied
+        ? 'Phone notifications need the latest CRI database migration before they can be enabled.'
+        : phonePushEnabled
+          ? 'This phone is connected. CRI can show eligible alerts on the lock screen even when the app is closed.'
+          : 'Enable this phone to receive eligible CRI alerts on the lock screen and in the phone notification centre.';
   $('#screen').innerHTML = `
   <div class="page-shell">
     <div class="profile-hero">
@@ -2451,6 +2531,11 @@ async function viewAccount() {
         <summary>🔔 Notification preferences</summary>
         <div class="accordion-body">
           <p class="muted" style="margin:0 0 13px">New market items, bookings, payments and messages arrive immediately in your notification centre. App tips and announcements are grouped to no more than once every two days; browser summaries are optional and limited to one quiet reminder every five minutes.</p>
+          <div class="notice-card" style="margin:0 0 14px;background:#eef7f1;border-color:#c7decf">
+            <strong>📱 Phone lock-screen notifications</strong>
+            <p>${esc(phonePushMessage)} These are standard Web Push alerts, like other apps in your phone notification centre. You choose the categories below; CRI does not send WhatsApp or Facebook messages.</p>
+            <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-top:9px"><button type="button" class="button ${phonePushEnabled ? 'button-quiet' : 'button-primary'}" id="npPushButton" ${!phonePushSupport || (!pushState.enabled || !pushState.migrationApplied) ? 'disabled' : ''}>${phonePushEnabled ? 'Turn off on this phone' : phonePushStateLabel(phonePushEnabled, pushState, phonePushSupport)}</button>${phonePushEnabled ? '<button type="button" class="button button-quiet" id="npPushTest">Send a test alert</button>' : ''}<small style="color:var(--muted)">Permission: ${esc(browserPermission)}</small></div>
+          </div>
           <form id="notificationPrefsForm" class="notification-preferences-form">
             <label class="checkbox-line"><input type="checkbox" id="npMessages" ${np.messages ? 'checked' : ''}> <span><b>Messages</b><small>When someone sends you a message.</small></span></label>
             <label class="checkbox-line"><input type="checkbox" id="npTransactions" ${np.transactions ? 'checked' : ''}> <span><b>Bookings and payments</b><small>Bookings, escrow, delivery, payouts and refunds.</small></span></label>
@@ -2492,7 +2577,7 @@ async function viewAccount() {
         <div class="accordion-body" style="padding-top:17px">
           <div class="notice-card" style="background:#fff0ed;border-color:#f0c3b9;color:#a84436;margin:0 0 13px">
             <strong>⚠️ Think carefully before deleting</strong>
-            <p style="color:#a84436">Your listings and ongoing bookings will be removed. However, under the Terms &amp; Conditions (v2.0) you agreed to, <b>VICX records — your phone number, IP addresses, devices and activity history — are retained</b> for fraud tracking, and cannot be erased by deleting your account.</p>
+            <p style="color:#a84436">Your listings and ongoing bookings will be removed. However, under the Terms &amp; Conditions (v3.0) you agreed to, <b>VICX records — your phone number, IP addresses, devices and activity history — are retained</b> for fraud tracking, and cannot be erased by deleting your account.</p>
           </div>
           <form class="form-card" id="deleteForm" style="box-shadow:none;max-width:none">
             <div class="form-field">
@@ -2543,6 +2628,30 @@ async function viewAccount() {
   bindLocationFields('pf');
   const notificationPrefsForm = $('#notificationPrefsForm');
   const notificationPermission = $('#npPermission');
+  const phonePushButton = $('#npPushButton');
+  if (phonePushButton) phonePushButton.onclick = async () => {
+    phonePushButton.disabled = true;
+    try {
+      if (phonePushEnabled) {
+        await disablePhonePush();
+        toast('Phone notifications turned off on this device.');
+      } else {
+        await enablePhonePush();
+        toast('Phone lock-screen notifications are enabled on this device. 📱');
+      }
+      await viewAccount();
+    } catch (e) {
+      phonePushButton.disabled = false;
+      toast(e.message, true);
+    }
+  };
+  const phonePushTest = $('#npPushTest');
+  if (phonePushTest) phonePushTest.onclick = async () => {
+    phonePushTest.disabled = true;
+    try { await api('/api/push/test', { method: 'POST' }); toast('A test alert was sent. Lock the phone or close CRI to check it.'); }
+    catch (e) { toast(e.message, true); }
+    finally { phonePushTest.disabled = false; }
+  };
   if (notificationPermission) notificationPermission.onclick = async () => {
     if (typeof Notification === 'undefined') return toast('Browser alerts are not supported on this device.', true);
     try {
@@ -2716,16 +2825,16 @@ async function viewAdmin() {
     ${refundRequests.length ? `
     <div class="section-heading" style="margin-top:26px"><div><span class="eyebrow" style="color:#a84436"><i style="background:#a84436;box-shadow:0 0 0 4px rgba(168,68,54,.15)"></i>Refund requests</span><h2>24-hour non-delivery refunds</h2><p>Buyers requested a refund because the seller did not deliver within 24 hours. Only you can authorize the refund.</p></div></div>
     <table class="admin-table" style="margin-bottom:10px">
-      <thead><tr><th>Item</th><th>Buyer</th><th>Amount</th><th>Payment</th><th>Requested</th><th></th></tr></thead>
+      <thead><tr><th>Item</th><th>Buyer</th><th>Amount</th><th>Payment</th><th>Requested</th><th>Status</th><th></th></tr></thead>
       <tbody>${refundRequests.map(r => `<tr>
         <td><strong>${esc(r.itemTitle)}</strong><br><small style="color:var(--muted)">${esc(r.deliveryDetails ? 'Delivery details provided' : 'No delivery details provided')}</small></td>
         <td><strong>${esc(r.buyerName)}</strong><br><small style="color:var(--muted)">${esc(r.buyerEmail)}</small></td>
-        <td><b>${naira(r.total)}</b></td>
+        <td><b>${naira(r.paymentAmount || r.total)}</b></td>
         <td>${timeAgo(r.paidAt)}</td>
         <td>${timeAgo(r.refundRequestedAt)}</td>
+        <td><span class="status-badge status-${r.refundStatus === 'processed' || r.paymentStatus === 'refunded' ? 'released' : r.refundStatus === 'failed' || r.refundStatus === 'needs-attention' || r.refundStatus === 'manual_review' ? 'declined' : 'active'}"><i></i>${esc(r.refundStatus || 'awaiting admin')}</span></td>
         <td>
-          <button class="button button-primary button-small" data-rr="authorize_refund" data-id="${esc(r.id)}">✅ Authorize refund</button>
-          <button class="button button-danger button-small" data-rr="deny_refund" data-id="${esc(r.id)}">Deny</button>
+          ${r.paymentStatus === 'refunded' ? '<small>Provider processed</small>' : `<button class="button button-primary button-small" data-rr="authorize_refund" data-id="${esc(r.id)}">✅ Authorize refund</button><button class="button button-quiet button-small" data-rr="verify_refund" data-id="${esc(r.id)}">Verify provider</button><button class="button button-danger button-small" data-rr="deny_refund" data-id="${esc(r.id)}">Deny</button>`}
         </td>
       </tr>`).join('')}</tbody>
     </table>` : ''}
@@ -2811,13 +2920,17 @@ async function viewAdmin() {
   });
   $$('[data-rr]').forEach(b => b.onclick = async () => {
     const action = b.dataset.rr;
+    if (action === 'verify_refund') {
+      try { await api('/api/admin/refunds/' + b.dataset.id + '/verify', { method: 'POST' }); toast('Provider refund status checked.'); viewAdmin(); } catch (e) { toast(e.message, true); }
+      return;
+    }
     const label = action === 'authorize_refund'
-      ? 'Authorize refunding this buyer? Their escrow payment will be returned.'
+      ? 'Authorize refunding this buyer? Paystack will process the return to the original payment method where available.'
       : 'Deny this refund request? The money stays in escrow.';
     if (!confirm(label)) return;
     try {
-      await api('/api/admin/refunds/' + b.dataset.id, { method: 'PATCH', body: { action } });
-      toast(action === 'authorize_refund' ? 'Refund authorized — buyer has been paid back.' : 'Refund request denied.');
+      const result = await api('/api/admin/refunds/' + b.dataset.id, { method: 'PATCH', body: { action } });
+      toast(action === 'authorize_refund' ? (result.booking && result.booking.paymentStatus === 'refunded' ? 'Provider refund processed. ✅' : 'Refund authorized — Paystack refund requested and remains auditable.') : 'Refund request denied.');
       viewAdmin();
     } catch (e) { toast(e.message, true); }
   });
@@ -2833,46 +2946,33 @@ function viewTerms() {
   $('#screen').innerHTML = `
   <div class="page-shell">
     <div class="page-intro">
-      <span class="eyebrow"><i></i>Legal · Version 2.0</span>
+      <span class="eyebrow"><i></i>Legal · Version 3.0</span>
       <h1>Terms &amp; Conditions</h1>
-      <p>The rules of CRI Campus Thrift Hub, operated by Classic Resource Innovation Ltd. By creating an account you agree to everything on this page — including the <b>first-three-purchases buyer policy, fixed 2.5% seller fee and VICX</b> anti-fraud tracking system. If you do not agree, please do not create an account.</p>
+      <p>These plain-language terms govern CRI Campus Thrift Hub, operated by Classic Resource Innovation Ltd. Please read them before listing, booking or paying.</p>
       ${supportHtml()}
     </div>
     <div class="policy-card">
-      <h2>1. About the market</h2>
-      <p>CRI Campus Thrift Hub is a student marketplace operated by CRI — Classic Resource Innovation Ltd. It connects student sellers with student buyers of fairly-used items. The platform arranges listings, bookings, escrow and messages; it does not own the items. It is not a business advertising directory, student-services marketplace or business-promotion section. Where Paystack is enabled, payment is processed through Paystack and governed by the escrow rules below.</p>
-      <h2>2. Your account</h2>
-      <p>You must provide your real full name, a valid email address, and — optionally but recommended — a phone number. One account per person. You are responsible for keeping your password safe and for everything done through your account.</p>
-      <h2>3. Trading rules</h2>
-      <p>List only legal items you truly own, describe them honestly, and price them fairly. Prohibited: stolen goods, counterfeit items, weapons, drugs, and any form of payment scam. Misleading listings will be removed and repeat offenders suspended.</p>
-      <h2>4. Commission, escrow and bookings</h2>
-      <p>The first <b>three qualifying purchases</b> for each buyer have <b>0% buyer commission</b>. From the fourth purchase onward, the buyer commission is <b>1%</b>. Sellers pay a fixed <b>2.5%</b> commission on marketplace sales. For example, on a ₦10,000 item a buyer within the first three purchases pays ₦10,000; a later buyer pays ₦10,100. In both cases, the seller receives ₦9,750 after escrow release and CRI receives the applicable commission. The buyer count and exact fee split are captured on the booking before payment; historical bookings are never silently repriced.</p>
-      <p>When a buyer books an item, it is reserved for 24 hours. After the buyer records payment, the money is held in escrow: the seller can see payment but cannot withdraw it. The seller must promptly provide a phone number, delivery time and meeting location. Buyer confirmation creates a payout request; the transaction is completed only after the supported provider confirms the payout. If delivery has not happened within 24 hours of payment, the buyer may request a refund; <b>only an administrator can authorize that refund</b>. Completed purchases are stamped with the official SOLD seal.</p>
-      <h2>5. VICX — anti-fraud tracking and disclosure</h2>
-      <p>To protect honest students from fraud and misconduct, our <b>VICX</b> system (Verified Identity &amp; Connection eXchange) records, for every account:</p>
-      <ul>
-        <li>the <b>phone number</b> on the account;</li>
-        <li>the <b>IP address</b> used at sign-up and at every sign-in;</li>
-        <li>the <b>devices and browsers</b> used, including a persistent <b>device fingerprint</b>;</li>
-        <li><b>sign-in and sign-out history</b>, including failed sign-in attempts;</li>
-        <li>key activity — items posted and bookings made.</li>
-      </ul>
-      <p>This information is collected <b>only</b> to investigate suspected fraud, scams or misconduct, is visible only to market administrators, and may be shared with law enforcement or the school authorities where the law or an investigation requires it. Accounts created from the same IP address or device may be linked during an investigation. You may view the data tracked about you at any time on your Account page. <b>If you do not agree to this tracking, do not create an account.</b></p>
-      <h2>6. Non-delivery fraud &amp; the device blacklist</h2>
-      <p>Accepting a buyer's payment without delivering the item is fraud. A buyer who has paid may open a <b>fraud case</b>; VICX then snapshots the seller's phone number, email, IP addresses, devices and message history. If the company confirms the fraud, the seller's account is <b>suspended</b> and their <b>devices and IP addresses are permanently blacklisted</b> — if that device or connection ever returns to the market, even under a new account, VICX automatically raises an alert for the administrators.</p>
-      <h2>7. Account deletion does not erase VICX records</h2>
-      <p>You may delete your account at any time from your Account page. Deleting removes your listings and ongoing bookings — but <b>not</b> your VICX records (phone, IP addresses, devices, activity, and any record of violations), which are retained under these terms for fraud prevention. Signing up again with a previously deleted email is flagged to the administrators.</p>
-      <h2>8. Misconduct and enforcement</h2>
-      <p>Fraud, fake listings, harassment, or circumventing the market's rules may lead to immediate suspension, removal of listings, cancellation of bookings, and a permanent VICX record of the violation.</p>
-      <h2>9. Safety</h2>
-      <p>Meet buyers and sellers in public campus locations during the day, inspect items before paying, and keep conversations inside the market's messages so there is a record if anything goes wrong.</p>
-      <h2>10. Changes to these terms</h2>
-      <p>We may update these terms as the market grows. Material changes will be announced, and continued use of the market means you accept the updated version.</p>
-      <h2>11. Contact</h2>
-      <p>Questions about these terms, support requests, complaints or a fraud report? Use the support contacts below. Keep payment and delivery evidence so the team can investigate securely.</p>
+      <h2>1. What CRI is</h2>
+      <p>CRI Campus Thrift Hub is a student marketplace. It helps students discover listings, communicate, book items and complete safer campus handovers. CRI does not own, inspect or guarantee every item listed by a member. Members are responsible for accurate descriptions, lawful ownership and safe handover.</p>
+      <h2>2. Accounts and acceptable use</h2>
+      <p>Use accurate account information, protect your password and do not share access. List only legal items you own or are authorised to sell. Counterfeit, stolen, dangerous or prohibited goods, payment scams, harassment and attempts to bypass CRI safeguards are not allowed. CRI may restrict or suspend accounts where necessary to protect members or comply with law.</p>
+      <h2>3. Pricing and fees</h2>
+      <p>CRI currently charges sellers a transparent <b>${sellerRate()}% marketplace commission</b> on completed paid sales. The first three qualifying purchases may have a 0% CRI buyer service commission, followed by the displayed buyer service rate. Where Paystack processing fees are passed through, the exact processor fee is displayed before checkout; it is separate from CRI's seller commission and is not hidden in the item price. The checkout total, seller payout estimate and each fee split are recorded on the booking. Historical bookings are never silently repriced.</p>
+      <h2>4. Booking and escrow-style payment workflow</h2>
+      <p>A booking reserves an item for the stated payment window. When Paystack is enabled, the buyer pays through Paystack and CRI records an escrow-style transaction hold. The seller cannot treat a buyer payment as a completed bank payout. The seller must deliver the item and the buyer should inspect it before confirming receipt.</p>
+      <p>After the buyer confirms receipt, CRI creates one idempotent payout request to the seller's verified Paystack recipient. The sale is marked complete only after Paystack reports a conclusive successful transfer. A provider-pending, OTP, failed, reversed or inconclusive response may delay completion and may require review. Provider settlement timing, transfer eligibility, fees and bank processing are controlled by Paystack and the recipient bank.</p>
+      <h2>5. Delivery, disputes and refunds</h2>
+      <p>Use public campus meeting points, keep delivery details inside CRI messages and never share a home address unnecessarily. If an item is not delivered or a serious problem occurs, open a report promptly with evidence. Only an authorised CRI administrator can approve a refund or dispute resolution, and CRI may request evidence from both parties. A refund or payout decision is never based solely on a screenshot or an unverified claim.</p>
+      <h2>6. Security and fraud prevention</h2>
+      <p>CRI uses account, device, IP and activity signals to prevent account takeover, payment fraud and repeated abuse. Access to security evidence is restricted to authorised administrators and is reviewed only for legitimate safety, dispute, legal or operational purposes. We do not promise that any online service or fraud investigation can recover every loss.</p>
+      <h2>7. Privacy</h2>
+      <p>Our <button class="text-button" data-nav="privacy">Privacy Policy</button> explains the personal data we collect, why we use it, the payment information handled by Paystack, retention, deletion requests and your choices. By creating an account, you confirm that you have read these terms and the Privacy Policy.</p>
+      <h2>8. Changes and contact</h2>
+      <p>We may update these terms as the service, fees or payment providers change. Material changes will be announced where appropriate. Questions, complaints, privacy requests and payout disputes can be sent to the support contacts below.</p>
       ${supportHtml()}
     </div>
   </div>`;
+  $$('[data-nav="privacy"]', $('#screen')).forEach(b => b.onclick = () => nav('privacy'));
 }
 
 /* ---------------- view: VICX console (admin) ---------------- */
@@ -3135,24 +3235,39 @@ function viewPrivacy() {
   $('#screen').innerHTML = `
   <div class="page-shell">
     <div class="page-intro">
-      <span class="eyebrow"><i></i>Legal</span>
-      <h1>Privacy policy</h1>
-      <p>How CRI Campus Thrift Hub handles your information.</p>
+      <span class="eyebrow"><i></i>Legal · Version 3.0</span>
+      <h1>Privacy Policy</h1>
+      <p>How Classic Resource Innovation Ltd, operator of CRI Campus Thrift Hub, handles information about members and visitors.</p>
       ${supportHtml()}
     </div>
     <div class="policy-card">
-      <h2>1. Who we are</h2>
-      <p>CRI Campus Thrift Hub is a student marketplace operated by CRI — Classic Resource Innovation Ltd. This policy explains what we collect, why, and the choices you have.</p>
-      <h2>2. What we collect</h2>
-      <p>We store the account details you give us (name, email, optional phone and photo), the listings you post (photos, price, description), your messages with other users, and your bookings. Passwords are stored only as salted hashes — never in plain text.</p>
-      <h2>3. VICX anti-fraud data</h2>
-      <p>Under the Terms &amp; Conditions you agreed to at sign-up, our VICX system also records your phone number, the IP address and device used at sign-up and every sign-in (including failed attempts), and key activity such as items posted and bookings made. This is used <b>only</b> to investigate suspected fraud or misconduct, is visible only to market administrators, and may be shared with the authorities where the law requires. You can review everything tracked about you on your Account page.</p>
-      <h2>3. How we use it</h2>
-      <p>Your name and photo appear next to your listings and in chats so buyers and sellers can recognise each other. Your email is used only for account purposes and is never shown to other users. We never sell your data.</p>
-      <h2>4. Your choices</h2>
-      <p>You can edit your profile, change your password, or delete your listings at any time from your account page. To have your account erased completely, contact the marketplace administrator.</p>
-      <h2>5. Trading safely</h2>
-      <p>CRI Campus Thrift Hub connects buyers and sellers and, where Paystack is enabled, routes payments through Paystack escrow. We do not own the items or guarantee their condition. Meet in public campus locations, inspect items before confirming receipt, and keep agreements inside the app's messages.</p>
+      <h2>1. Who controls your data</h2>
+      <p>Classic Resource Innovation Ltd operates CRI Campus Thrift Hub. For privacy questions, access requests, corrections or deletion requests, contact <a href="mailto:classicresourceinnovationltd@gmail.com">classicresourceinnovationltd@gmail.com</a> or call/WhatsApp <a href="tel:07040755204">07040755204</a>.</p>
+      <h2>2. Information we collect</h2>
+      <ul>
+        <li><b>Account information:</b> name, email, optional phone number, profile image, institution, campus and broad location details you choose to provide.</li>
+        <li><b>Marketplace information:</b> listings, photographs, videos, prices, offers, messages, bookings, delivery details, reviews, notifications and support/dispute records.</li>
+        <li><b>Payment and payout records:</b> payment references, amounts, status, masked recipient details and provider event records. Paystack handles card, bank and sensitive payment credentials; CRI does not store full card numbers or full bank account numbers.</li>
+        <li><b>Security information:</b> IP address, browser/device signals, sign-in events and failed sign-in attempts. Approximate location is collected only when you choose to share it.</li>
+        <li><b>Technical information:</b> session cookies, local preferences and basic logs needed to keep the website secure and usable.</li>
+      </ul>
+      <h2>3. Why we use it</h2>
+      <p>We use information to create and secure accounts, publish listings, provide messages and notifications, process bookings and payments, hold and release transaction records, verify payout recipients, prevent fraud and account takeover, investigate disputes, provide support, improve reliability, comply with legal obligations and protect members.</p>
+      <h2>4. Payment providers and service providers</h2>
+      <p>Paystack processes payment collections and, where enabled, seller transfers under its own terms and privacy documentation. Supabase provides database/authentication infrastructure and Render hosts the application. We share only the information needed for the relevant service, such as payment amount/reference or payout recipient details. We do not sell member personal information.</p>
+      <h2>5. Security safeguards</h2>
+      <p>CRI uses HTTPS, secure HTTP-only session cookies, salted password hashing, access controls, rate limits, security headers, restricted server-side database access and redacted provider event records. No internet service is completely risk-free, so protect your password, sign out of shared devices and report suspicious activity immediately.</p>
+      <h2>6. Fraud and safety records</h2>
+      <p>Security signals are restricted to authorised personnel and used proportionately for fraud prevention, disputes, account protection and lawful requests. We may preserve relevant evidence after an account is closed when needed to prevent repeat abuse, resolve a financial dispute or meet a legal obligation. We do not use security data for unrelated advertising.</p>
+      <h2>7. Retention</h2>
+      <p>We keep active-account and marketplace information while needed to provide the service. Payment, payout, accounting, dispute and fraud records may be retained for the period needed for settlement, chargeback, safety and legal obligations. When information is no longer needed, we aim to delete it, anonymise it or securely restrict access.</p>
+      <h2>8. Your choices</h2>
+      <p>You can update profile information, change your password, manage notification preferences, decline optional location sharing, request access or correction, and request account deletion. Deletion does not erase records that must be retained for an active transaction, financial reconciliation, fraud prevention or legal compliance. Contact support and include the email on the account; we may verify ownership before responding.</p>
+      <h2>9. Children and lawful use</h2>
+      <p>CRI is intended for students who can lawfully create an account and enter marketplace transactions where they live. If you are not legally able to use the service independently, use it only with the required parent, guardian or institutional permission.</p>
+      <h2>10. Updates</h2>
+      <p>We may update this policy when the product, providers, law or security practices change. The version and effective date shown on the published policy will be updated, and material changes will be communicated where appropriate.</p>
+      <p class="policy-note"><b>Last reviewed:</b> 13 November 2026 · This policy is written in plain language for launch review. Obtain local legal advice before relying on it as a complete statutory notice.</p>
     </div>
   </div>`;
 }
