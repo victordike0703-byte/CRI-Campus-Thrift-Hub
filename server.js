@@ -82,15 +82,25 @@ function toSnakeFilter(filter) {
 }
 
 /* ---------------- Supabase REST client (zero dependency) ---------------- */
+function supabaseApiHeaders(key, extra = {}) {
+  const headers = { apikey: key, ...extra };
+
+  // New Supabase sb_ keys are not JWTs.
+  // Only legacy anon/service_role JWTs need Authorization Bearer.
+  if (!String(key || '').startsWith('sb_')) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+
+  return headers;
+}
+
 async function sbRequest(method, tablePath, body = {}, useServiceRole = true) {
   const key = useServiceRole ? SUPABASE_SERVICE_ROLE_KEY : SUPABASE_ANON_KEY;
-  const headers = {
-    apikey: key,
-    Authorization: `Bearer ${key}`,
+  const headers = supabaseApiHeaders(key, {
     'Content-Type': 'application/json',
     Accept: 'application/json',
     Prefer: 'return=representation'
-  };
+  });
   const url = `${SUPABASE_URL}/rest/v1/${tablePath}`;
   const res = await fetch(url, {
     method,
@@ -1374,12 +1384,10 @@ async function saveDataUrl(dataUrl, bucket = 'item-photos') {
   const name = `${bucket === 'item-photos' ? 'img' : 'vid'}_${crypto.randomBytes(8).toString('hex')}${ext}`;
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${bucket}/${name}`, {
     method: 'POST',
-    headers: {
-      apikey: SUPABASE_SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-      'Content-Type': contentType,
-      'x-upsert': 'true'
-    },
+    headers: supabaseApiHeaders(SUPABASE_SERVICE_ROLE_KEY, {
+  'Content-Type': contentType,
+  'x-upsert': 'true'
+}),
     body: buf
   });
   if (!res.ok) {
