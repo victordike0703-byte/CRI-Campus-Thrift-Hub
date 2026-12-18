@@ -1,0 +1,313 @@
+/*
+  CRI Campus Thrift Hub — premium type system
+  Display: Sora — distinctive geometric headlines and brand moments.
+  Text: Plus Jakarta Sans — warm, highly legible interface copy.
+  Both families are self-hosted so the PWA remains polished offline and
+  the in-app preview does not depend on a third-party stylesheet.
+*/
+@font-face {
+  font-family: 'Sora';
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('/fonts/sora-latin-ext.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Sora';
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('/fonts/sora-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('/fonts/jakarta-latin-ext.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('/fonts/jakarta-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  --font-body: 'Plus Jakarta Sans', 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-display: 'Sora', 'Plus Jakarta Sans', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  --type-body-size: 15px;
+  --type-body-leading: 1.62;
+  --type-label-leading: 1.35;
+}
+
+html,
+body {
+  font-family: var(--font-body);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-leading);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body,
+button,
+input,
+select,
+textarea {
+  font-family: var(--font-body);
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-family: var(--font-display);
+  font-weight: 650;
+  line-height: 1.16;
+  letter-spacing: -0.038em;
+  text-wrap: balance;
+}
+
+h1 { font-weight: 750; }
+h2 { font-weight: 700; }
+h3 { font-weight: 650; }
+h4,
+h5,
+h6 { font-weight: 650; }
+
+p,
+li,
+dd,
+dt,
+label,
+input,
+select,
+textarea,
+small {
+  font-family: var(--font-body);
+}
+
+p,
+li {
+  letter-spacing: -0.006em;
+}
+
+/* Brand, navigation and action language */
+.brand,
+.brand-copy > span,
+.home-hero h1,
+.page-intro h1,
+.section-heading h2,
+.detail-card h1,
+.profile-hero h1,
+.locked-card h2,
+.cta-band h2,
+.modal h2,
+.policy-card h2,
+.wallet-card h2,
+.rewards-hero h2,
+.item-card-body h3,
+.request-card h3,
+.reward-card h3,
+.how-card h3,
+.ambassador-card h2,
+.stat-card h3,
+.price-tag,
+.wallet-amount,
+.rewards-points,
+.hero-tag b,
+.hub-core-mark,
+.hub-node b {
+  font-family: var(--font-display);
+}
+
+.brand {
+  font-weight: 700;
+  letter-spacing: -0.045em;
+}
+
+.brand-copy > span {
+  font-weight: 700;
+  letter-spacing: -0.045em;
+}
+
+.brand-copy small,
+.footer-brand-copy small,
+.footer-description {
+  font-weight: 500;
+  letter-spacing: 0.005em;
+}
+
+.nav-link,
+.footer-links button,
+.install-app,
+.invite-nav {
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.button {
+  font-family: var(--font-body);
+  font-weight: 700;
+  letter-spacing: -0.012em;
+}
+
+.button-small {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.text-button {
+  font-weight: 650;
+  letter-spacing: -0.006em;
+}
+
+.eyebrow,
+.status-badge,
+.availability-badge,
+.condition-badge,
+.commission-note,
+.item-meta,
+.meta-chip,
+.nav-dot,
+.hero-proof,
+.trust-item,
+.admin-table th,
+.profile-stat span,
+.booked-panel h4,
+.commission-preview h4 {
+  font-family: var(--font-body);
+  font-weight: 700;
+  letter-spacing: 0.055em;
+}
+
+.eyebrow {
+  font-weight: 750;
+  letter-spacing: 0.15em;
+}
+
+/* Comfortable reading measure and premium numeric rhythm */
+.page-intro > p,
+.home-hero-copy > p,
+.modal-intro,
+.notice-card,
+.policy-card,
+.description-block,
+.footer-description {
+  max-width: 68ch;
+  line-height: 1.68;
+}
+
+.price-tag,
+.wallet-amount,
+.rewards-points,
+.booked-countdown,
+.stat-card h3,
+.profile-stat b,
+.order-breakdown b,
+.commission-preview dd {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+.form-field label,
+.form-card label,
+.form-card small,
+.modal label {
+  line-height: var(--type-label-leading);
+}
+
+.form-field label,
+.form-card label,
+.modal label {
+  font-weight: 650;
+  letter-spacing: 0.005em;
+}
+
+.form-card small,
+.modal-intro,
+.muted,
+.item-card-foot,
+.item-meta,
+.footer-support,
+.footer-links button {
+  font-weight: 500;
+}
+
+.admin-table code,
+.vicx-self code {
+  font-family: var(--font-mono);
+  letter-spacing: 0;
+}
+
+/* Refined display scale; existing component layouts remain unchanged. */
+.home-hero h1 {
+  font-weight: 750;
+  letter-spacing: -0.062em;
+}
+
+.page-intro h1,
+.detail-card h1,
+.profile-hero h1 {
+  font-weight: 700;
+  letter-spacing: -0.052em;
+}
+
+.section-heading h2,
+.cta-band h2,
+.modal h2,
+.policy-card h2 {
+  font-weight: 700;
+  letter-spacing: -0.045em;
+}
+
+.item-card-body h3,
+.request-card h3,
+.reward-card h3,
+.how-card h3,
+.chat-head h3,
+.seller-row-copy h3,
+.case-head h3 {
+  font-weight: 650;
+  letter-spacing: -0.025em;
+}
+
+/* Better wrapping on small screens without making copy feel cramped. */
+@media (max-width: 640px) {
+  html,
+  body { font-size: 14px; }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 { letter-spacing: -0.032em; }
+
+  .home-hero h1 { letter-spacing: -0.052em; }
+  .eyebrow { letter-spacing: 0.12em; }
+  .page-intro > p,
+  .home-hero-copy > p,
+  .modal-intro { line-height: 1.62; }
+}
+
+@media (prefers-contrast: more) {
+  body { -webkit-font-smoothing: auto; }
+}
+
+::selection {
+  color: #f7fbf1;
+  background: #2f6652;
+}
