@@ -1,4 +1,4 @@
-const CACHE = 'cri-shell-v19';
+const CACHE = 'cri-shell-v20';
 const SHELL = [
   '/',
   '/index.html',
