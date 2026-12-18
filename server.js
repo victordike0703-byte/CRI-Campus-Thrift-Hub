@@ -2454,7 +2454,7 @@ async function handleApi(req, res, pathname, query) {
     if (!PUSH_CONFIGURED || !await pushSubscriptionSchemaAvailable()) return fail(res, 503, 'Phone notifications are not ready for testing.');
     const subscriptions = await dbFind(TABLES.pushSubscriptions, `profileId=eq.${encodeURIComponent(me.id)}&enabled=eq.true&limit=20`, 'id');
     if (!subscriptions.length) return fail(res, 400, 'Enable phone notifications on this device first.');
-    const rows = await notify(me.id, 'phone_test', 'CRI phone notification test', 'If you can see this on your lock screen, phone notifications are working.', { dedupeKey: `phone-push-test:${me.id}`, cooldownMs: 5 * 60 * 1000 });
+  const rows = await notify(me.id, 'phone_test', 'CRI notification check', 'You asked CRI Campus Thrift Hub to check this phone. Open CRI to review your notification settings.', { dedupeKey: `phone-push-test:${me.id}`, cooldownMs: 5 * 60 * 1000 });
     return ok(res, { ok: true, sent: !!rows.length });
   }
 
