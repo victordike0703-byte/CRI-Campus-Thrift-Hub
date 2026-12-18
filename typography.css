@@ -311,3 +311,283 @@ li {
   color: #f7fbf1;
   background: #2f6652;
 }
+
+/*
+  Editorial organisation pass
+  Inspired by the calm spacing, clear hierarchy and restrained controls of
+  premium hospitality marketplaces such as Airbnb — while keeping CRI's
+  emerald palette, existing content, component structure and behaviour.
+*/
+.site-header {
+  box-shadow: 0 1px 0 rgba(30, 48, 42, 0.025), 0 8px 24px rgba(30, 48, 42, 0.025);
+}
+
+.nav-wrap {
+  width: min(1240px, 100%);
+  min-height: 78px;
+  padding-inline: 28px;
+}
+
+.main-nav {
+  gap: 18px;
+}
+
+.nav-link {
+  padding: 10px 3px;
+  font-size: 12.5px;
+}
+
+.page-shell {
+  max-width: 1120px;
+  padding: clamp(30px, 4vw, 48px) 28px 76px;
+}
+
+.page-intro h1 {
+  max-width: 780px;
+  margin-top: 12px;
+}
+
+.page-intro > p {
+  max-width: 640px;
+  line-height: 1.7;
+}
+
+/* Account/profile screens: a centred, calm workspace instead of a full-width
+   wall of fields. The HTML and submission behaviour remain unchanged. */
+.profile-hero,
+.account-shortcuts,
+.accordion {
+  width: min(100%, 980px);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.profile-hero {
+  padding: 28px 32px;
+  border-radius: 24px;
+  box-shadow: 0 14px 42px rgba(29, 58, 43, 0.055);
+}
+
+.profile-hero h1 {
+  font-size: clamp(24px, 3vw, 31px);
+}
+
+.profile-stats {
+  gap: 10px;
+}
+
+.profile-stat {
+  min-width: 74px;
+  padding: 11px 14px;
+  border-radius: 14px;
+}
+
+.account-shortcuts {
+  margin-top: 18px;
+  margin-bottom: 14px;
+}
+
+.account-shortcuts .button {
+  min-height: 40px;
+  font-size: 12px;
+}
+
+.accordion {
+  margin-top: 18px;
+  gap: 13px;
+}
+
+.accordion details {
+  border-radius: 18px;
+  box-shadow: 0 9px 28px rgba(29, 58, 43, 0.035);
+}
+
+.accordion summary {
+  min-height: 58px;
+  padding: 17px 22px;
+  font-size: 13px;
+  letter-spacing: -0.012em;
+}
+
+.accordion .accordion-body {
+  padding: 3px 22px 27px;
+}
+
+.accordion .form-card {
+  max-width: none;
+  padding: 10px 0 0;
+  border: 0;
+  background: transparent;
+}
+
+.accordion .form-grid {
+  column-gap: 24px;
+  row-gap: 20px;
+}
+
+.accordion .form-card .form-field {
+  margin-bottom: 0;
+}
+
+.form-field label,
+.form-card label,
+.modal label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.form-field input,
+.form-field select,
+.form-card input,
+.form-card select,
+.form-card textarea,
+.modal input,
+.modal select,
+.modal textarea {
+  min-height: 48px;
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 13px;
+  transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
+}
+
+.form-field input:hover,
+.form-field select:hover,
+.form-card input:hover,
+.form-card select:hover,
+.form-card textarea:hover,
+.modal input:hover,
+.modal select:hover,
+.modal textarea:hover {
+  border-color: #c4d2c5;
+}
+
+.form-field input:focus,
+.form-field select:focus,
+.form-card input:focus,
+.form-card select:focus,
+.form-card textarea:focus,
+.modal input:focus,
+.modal select:focus,
+.modal textarea:focus {
+  border-color: #6c9d73;
+  box-shadow: 0 0 0 4px rgba(108, 157, 115, 0.13);
+  outline: 0;
+}
+
+.form-card small,
+.form-field small {
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.accordion .form-actions {
+  margin-top: 25px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.accordion .form-actions .button-primary {
+  min-width: 142px;
+}
+
+.button {
+  min-height: 44px;
+  border-radius: 12px;
+  font-size: 12.5px;
+}
+
+.button-primary,
+.button-accent {
+  letter-spacing: -0.018em;
+}
+
+/* Keep cards and reading blocks airy across the rest of the marketplace. */
+.item-card,
+.how-card,
+.reward-card,
+.request-card,
+.empty-state,
+.notice-card,
+.install-banner {
+  box-shadow: 0 8px 24px rgba(29, 58, 43, 0.028);
+}
+
+.section-heading {
+  margin-bottom: 21px;
+}
+
+.section-heading h2 {
+  font-size: clamp(23px, 2.5vw, 29px);
+}
+
+.item-card-body h3 {
+  line-height: 1.34;
+}
+
+.item-meta,
+.item-card-foot {
+  letter-spacing: 0;
+}
+
+@media (max-width: 1180px) and (min-width: 861px) {
+  .nav-wrap {
+    padding-inline: 20px;
+    gap: 16px;
+  }
+
+  .main-nav {
+    gap: 11px;
+  }
+
+  .nav-link {
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 640px) {
+  .nav-wrap {
+    min-height: 64px;
+    padding-inline: 16px;
+  }
+
+  .page-shell {
+    padding: 25px 16px 92px;
+  }
+
+  .profile-hero {
+    padding: 24px 19px;
+  }
+
+  .account-shortcuts {
+    gap: 8px;
+  }
+
+  .account-shortcuts .button {
+    flex: 1 1 100%;
+  }
+
+  .accordion summary {
+    min-height: 55px;
+    padding-inline: 17px;
+  }
+
+  .accordion .accordion-body {
+    padding-inline: 17px;
+  }
+
+  .accordion .form-card {
+    padding-top: 5px;
+  }
+
+  .accordion .form-actions {
+    align-items: stretch;
+    flex-direction: column-reverse;
+  }
+
+  .accordion .form-actions .button,
+  .accordion .form-actions .button-primary {
+    width: 100%;
+  }
+}
