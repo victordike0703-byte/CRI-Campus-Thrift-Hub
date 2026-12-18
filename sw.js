@@ -1,11 +1,11 @@
-const CACHE = 'cri-shell-v21';
+const CACHE = 'cri-shell-v22';
 const SHELL = [
   '/',
   '/index.html',
   '/styles.css?v=26',
   '/nationwide-v2.css?v=5',
   '/typography.css?v=2',
-  '/app.js?v=39',
+  '/app.js?v=40',
   '/fonts/inter-latin.woff2',
   '/fonts/inter-latin-ext.woff2',
   '/fonts/sora-latin.woff2',
